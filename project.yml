@@ -1,0 +1,151 @@
+name: KeyFlow
+options:
+  bundleIdPrefix: com.example.keyflow
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  KeyFlowEngine:
+    type: framework
+    platform: iOS
+    sources:
+      - path: KeyFlowEngine
+        excludes:
+          - Resources/bigrams_en.txt
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.keyflow.engine
+        GENERATE_INFOPLIST_FILE: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        DEFINES_MODULE: YES
+        SWIFT_OPTIMIZATION_LEVEL: -O
+
+  KeyFlowKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: KeyFlowKeyboard
+    dependencies:
+      - target: KeyFlowEngine
+    info:
+      path: KeyFlowKeyboard/Info.plist
+      properties:
+        CFBundleDisplayName: KeyFlow
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionAttributes:
+            IsASCIICapable: true
+            PrefersRightToLeft: false
+            PrimaryLanguage: en-US
+            RequestsOpenAccess: true
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+    entitlements:
+      path: KeyFlowKeyboard/KeyFlowKeyboard.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.keyflow
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.keyflow.app.keyboard
+        SKIP_INSTALL: YES
+
+  KeyFlowApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: KeyFlowApp
+    dependencies:
+      - target: KeyFlowEngine
+      - target: KeyFlowKeyboard
+        embed: true
+    info:
+      path: KeyFlowApp/Info.plist
+      properties:
+        CFBundleDisplayName: KeyFlow
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSAppleMusicUsageDescription: KeyFlow reads your currently playing song and artist so you can one-tap paste cleaned song queries into Ultimate Guitar and other apps.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.example.keyflow.url
+            CFBundleURLSchemes:
+              - keyflow
+    entitlements:
+      path: KeyFlowApp/KeyFlowApp.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.keyflow
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.keyflow.app
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+  KeyFlowEngineTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: KeyFlowEngineTests
+    dependencies:
+      - target: KeyFlowEngine
+      - target: KeyFlowApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.keyflow.engine.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/KeyFlowApp.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/KeyFlowApp
+        BUNDLE_LOADER: $(TEST_HOST)
+
+  KeyFlowKeyboardTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: KeyFlowKeyboardTests
+      - path: KeyFlowKeyboard
+        excludes:
+          - Info.plist
+          - KeyFlowKeyboard.entitlements
+    dependencies:
+      - target: KeyFlowEngine
+      - target: KeyFlowApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.keyflow.keyboard.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/KeyFlowApp.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/KeyFlowApp
+        BUNDLE_LOADER: $(TEST_HOST)
+
+schemes:
+  KeyFlowApp:
+    build:
+      targets:
+        KeyFlowEngine: all
+        KeyFlowKeyboard: all
+        KeyFlowApp: all
+        KeyFlowEngineTests: [test]
+        KeyFlowKeyboardTests: [test]
+    test:
+      targets:
+        - KeyFlowEngineTests
+        - KeyFlowKeyboardTests
