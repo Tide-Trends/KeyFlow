@@ -25,6 +25,20 @@ public struct ClipboardItem: Codable, Equatable, Identifiable {
         if singleLine.count <= 26 && head.count < 80 { return singleLine }
         return String(singleLine.prefix(25)) + "…"
     }
+
+    /// What the paste chip shows: a link as its site with the page under it, anything else as one run
+    /// of text the chip can wrap onto a second line.
+    public var chip: (title: String, detail: String?) {
+        let head = text.drop(while: { $0.isWhitespace }).prefix(400)
+        let line = head.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if !line.contains(" "), line.lowercased().hasPrefix("http"), let url = URLComponents(string: line), let host = url.host, !host.isEmpty {
+            let site = host.lowercased().hasPrefix("www.") ? String(host.dropFirst(4)) : host
+            var page = url.path.split(separator: "/").joined(separator: "/")
+            if let q = url.query, !q.isEmpty { page += "?" + (q.removingPercentEncoding ?? q) }
+            return (site, page.isEmpty ? nil : page)
+        }
+        return (String(line.prefix(160)), nil)
+    }
 }
 
 public final class ClipboardStore: ObservableObject {

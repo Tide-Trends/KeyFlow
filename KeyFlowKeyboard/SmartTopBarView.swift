@@ -13,6 +13,8 @@ public enum TopBarAction: Equatable {
     case restoreScrub
     case pasteOTP(String)
     case nowPlaying(String)
+    case hideSong(String)
+    case dismissSongMenu
     case insertText(String)
     case openEmails
     case openClipboard
@@ -47,7 +49,10 @@ public enum TopBarItem: Equatable {
     case word(AutocorrectCandidate, primary: Bool, quoted: Bool)
     case emoji(String)
     case action(title: String, systemImage: String?, action: TopBarAction, accent: Bool)
-    case clipboard(preview: String, full: String)
+    /// The copied text: a link's site and page, or text that wraps onto a second line.
+    case clipboard(title: String, detail: String?, full: String)
+    /// The song playing, with its artist under it. `text` is what a tap inserts.
+    case song(title: String, artist: String?, text: String)
     /// Tool-pill item rendered with the SF Symbol `"globe"` and title `"Next Keyboard"`,
     /// invoking `delegate?.topBarDidTrigger(.nextKeyboard)`.
     case nextKeyboard
@@ -691,9 +696,10 @@ public final class SmartTopBarView: UIView, UIScrollViewDelegate {
             $0.removeFromSuperview()
         }
         dynamicMaxWidthConstraints.removeAll()
+        chips.removeAll()
 
         for item in items {
-            if case .clipboard(_, let full) = item { expandableClipboard = full }
+            if case .clipboard(_, _, let full) = item { expandableClipboard = full }
         }
 
         // At most one subtle capsule in the entire row: first accented action, or clipboard if alone/first emphasized.
@@ -750,9 +756,31 @@ public final class SmartTopBarView: UIView, UIScrollViewDelegate {
         updateScrollCenteringAndFade()
     }
 
+    /// Chips in the scrolling row whose text wraps or shortens to the room there is.
+    private var chips: [BarChip] = []
+
+    /// One or two chips share the bar so that both are readable without scrolling; more than that scroll.
+    private func fitChips(in available: CGFloat) {
+        guard !chips.isEmpty else { return }
+        let others = scrollStack.arrangedSubviews.filter { !($0 is BarChip) }
+            .reduce(CGFloat(0)) { $0 + $1.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width }
+        let room = available - others - 8
+        guard chips.count <= 2, room / CGFloat(chips.count) >= 120 else {
+            chips.forEach { $0.fit(width: min(230, available - 12)) }
+            return
+        }
+        // A chip that needs less than its half leaves the rest to the other one.
+        var left = room, waiting = chips.sorted { $0.naturalWidth < $1.naturalWidth }
+        while !waiting.isEmpty {
+            let chip = waiting.removeFirst()
+            left -= chip.fit(width: left / CGFloat(waiting.count + 1))
+        }
+    }
+
     private func updateDynamicMaxWidths() {
         let available = slotArea.bounds.width
         guard available > 40 else { return }
+        fitChips(in: available)
         for entry in dynamicMaxWidthConstraints {
             entry.constraint.constant = max(88, available - entry.reserve)
         }
@@ -906,6 +934,13 @@ public final class SmartTopBarView: UIView, UIScrollViewDelegate {
             }
 
         case .action(let title, let imageName, let action, let accent):
+            // A whole sentence to insert (a suggested reply) wraps instead of losing its middle.
+            if case .insertText(let text) = action, imageName == nil, text.count > 24, text.contains(" ") {
+                let chip = BarChip(title: title, detail: nil, icon: nil, theme: chipTheme(capsule: emphasized),
+                                   onTap: { [weak self] in self?.delegate?.topBarDidTrigger(action) })
+                chips.append(chip)
+                return chip
+            }
             let holdHandler: (() -> Void)?
             switch action {
             case .pasteOTP, .restoreScrub, .nowPlaying, .openClipboard:
@@ -926,8 +961,24 @@ public final class SmartTopBarView: UIView, UIScrollViewDelegate {
                 onLongPress: holdHandler
             )
 
-        case .clipboard(let preview, let full):
-            return makeClipboardItem(preview: preview, full: full, capsule: emphasized, singleItem: singleItem)
+        case .song(let title, let artist, let text):
+            let chip = BarChip(
+                title: title, detail: artist, icon: symbol("music.note"), theme: chipTheme(capsule: emphasized),
+                onTap: { [weak self] in self?.delegate?.topBarDidTrigger(.nowPlaying(text)) },
+                onLongPress: { [weak self] in self?.delegate?.topBarDidLongPressAction(.nowPlaying(text)) }
+            )
+            chips.append(chip)
+            return chip
+
+        case .clipboard(let title, let detail, let full):
+            let chip = BarChip(
+                title: title, detail: detail, icon: symbol("doc.on.clipboard"), theme: chipTheme(capsule: emphasized),
+                onTap: { [weak self] in self?.delegate?.topBarDidTrigger(.paste(full)) },
+                onLongPress: { [weak self] in self?.delegate?.topBarDidTrigger(.expandClipboard(full)) },
+                onClose: { [weak self] in self?.delegate?.topBarDidDismissClipboard() }
+            )
+            chips.append(chip)
+            return chip
         }
     }
 
@@ -982,61 +1033,9 @@ public final class SmartTopBarView: UIView, UIScrollViewDelegate {
         return button
     }
 
-    private func makeClipboardItem(preview: String, full: String, capsule: Bool, singleItem: Bool) -> UIView {
-        let container = UIView()
-        container.translatesAutoresizingMaskIntoConstraints = false
-        container.backgroundColor = capsule ? theme.capsuleFill : .clear
-        container.layer.cornerRadius = Metrics.capsuleHeight / 2
-        container.layer.cornerCurve = .continuous
-
-        let pasteButton = BarItemButton()
-        pasteButton.configure(
-            title: preview,
-            symbolImage: symbol("doc.on.clipboard"),
-            font: .systemFont(ofSize: 14.5, weight: .regular),
-            titleColor: theme.primaryText,
-            iconColor: theme.itemIconTint,
-            capsuleColor: nil,
-            horizontalPadding: 0,
-            onTap: { [weak self] in self?.delegate?.topBarDidTrigger(.paste(full)) }
-        )
-        pasteButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let closeButton = ChromeIconButton()
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-        closeButton.configure(
-            symbolName: "xmark.circle.fill",
-            active: false,
-            tint: theme.chromeTint.withAlphaComponent(palette.isDark ? 0.42 : 0.34),
-            activeFill: .clear,
-            accessibilityLabel: "Dismiss Clipboard",
-            onTap: { [weak self] in self?.delegate?.topBarDidDismissClipboard() }
-        )
-
-        container.addSubview(pasteButton)
-        container.addSubview(closeButton)
-
-        let maxW = container.widthAnchor.constraint(lessThanOrEqualToConstant: singleItem ? 320 : 220)
-        maxW.isActive = true
-        if singleItem {
-            dynamicMaxWidthConstraints.append((maxW, 8))
-        }
-
-        NSLayoutConstraint.activate([
-            container.heightAnchor.constraint(equalToConstant: Metrics.capsuleHeight),
-
-            pasteButton.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
-            pasteButton.topAnchor.constraint(equalTo: container.topAnchor),
-            pasteButton.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            pasteButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -2),
-
-            closeButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
-            closeButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            closeButton.widthAnchor.constraint(equalToConstant: 28),
-            closeButton.heightAnchor.constraint(equalToConstant: Metrics.capsuleHeight)
-        ])
-
-        return container
+    private func chipTheme(capsule: Bool) -> BarChip.Theme {
+        BarChip.Theme(text: theme.primaryText, detail: theme.chromeTint.withAlphaComponent(palette.isDark ? 0.72 : 0.66), icon: theme.itemIconTint,
+                      close: theme.chromeTint.withAlphaComponent(palette.isDark ? 0.42 : 0.34), capsule: capsule ? theme.capsuleFill : nil)
     }
 
     // MARK: - Helpers
@@ -1605,6 +1604,145 @@ private final class BarItemButton: UIControl {
     @objc private func handleTap() {
         guard !didLongPress else { didLongPress = false; return }
         onTap?()
+    }
+}
+
+/// Song, clipboard or reply text that is too long for one line: a title with a line under it, or the text
+/// wrapped onto two lines. It takes the width the bar gives it and shortens at the end, never in the middle.
+private final class BarChip: UIView {
+
+    struct Theme { let text, detail, icon, close: UIColor; let capsule: UIColor? }
+
+    private let button = HighlightableControl()
+    private let iconView = UIImageView()
+    private let titleLabel = UILabel()
+    private let detailLabel = UILabel()
+    private var closeButton: ChromeIconButton?
+    private let title: String
+    private let detail: String?
+    private let hasIcon: Bool
+    private var widthConstraint: NSLayoutConstraint!
+    private var heightConstraint: NSLayoutConstraint!
+    private var textLeading: NSLayoutConstraint!
+
+    private static let oneLineFont = UIFont.systemFont(ofSize: 14.5)
+    private static let titleFont = UIFont.systemFont(ofSize: 13, weight: .medium)
+    private static let detailFont = UIFont.systemFont(ofSize: 10.5)
+    private static let wrappedFont = UIFont.systemFont(ofSize: 12)
+    private static let padding: CGFloat = 10
+    private static let iconSpace: CGFloat = 22
+    private static let closeSpace: CGFloat = 28
+
+    init(title: String, detail: String?, icon: UIImage?, theme: Theme, onTap: @escaping () -> Void,
+         onLongPress: (() -> Void)? = nil, onClose: (() -> Void)? = nil) {
+        self.title = title
+        self.detail = detail
+        hasIcon = icon != nil
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        backgroundColor = theme.capsule ?? .clear
+        layer.cornerCurve = .continuous
+
+        button.onTap = onTap
+        button.onLongPress = onLongPress
+        button.accessibilityLabel = [title, detail].compactMap { $0 }.joined(separator: ", ")
+        iconView.image = icon
+        iconView.tintColor = theme.icon
+        iconView.contentMode = .center
+        titleLabel.text = title
+        titleLabel.textColor = theme.text
+        titleLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.text = detail
+        detailLabel.font = Self.detailFont
+        detailLabel.textColor = theme.detail
+        detailLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.isHidden = detail == nil
+
+        let text = UIStackView(arrangedSubviews: [titleLabel, detailLabel])
+        text.axis = .vertical
+        text.alignment = .fill
+        text.isUserInteractionEnabled = false
+        for v in [button, iconView, text] { v.translatesAutoresizingMaskIntoConstraints = false }
+        addSubview(button)
+        button.addSubview(iconView)
+        button.addSubview(text)
+
+        widthConstraint = widthAnchor.constraint(equalToConstant: 120)
+        heightConstraint = heightAnchor.constraint(equalToConstant: 23)
+        textLeading = text.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.padding)
+        NSLayoutConstraint.activate([
+            widthConstraint, heightConstraint, textLeading,
+            button.leadingAnchor.constraint(equalTo: leadingAnchor),
+            button.topAnchor.constraint(equalTo: topAnchor),
+            button.bottomAnchor.constraint(equalTo: bottomAnchor),
+            button.trailingAnchor.constraint(equalTo: trailingAnchor, constant: onClose == nil ? 0 : -Self.closeSpace),
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.padding),
+            iconView.widthAnchor.constraint(equalToConstant: 17),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            text.centerYAnchor.constraint(equalTo: centerYAnchor),
+            text.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: onClose == nil ? -Self.padding : -2)
+        ])
+        if let onClose {
+            let close = ChromeIconButton()
+            close.translatesAutoresizingMaskIntoConstraints = false
+            close.configure(symbolName: "xmark.circle.fill", active: false, tint: theme.close, activeFill: .clear,
+                            accessibilityLabel: "Dismiss Clipboard", onTap: onClose)
+            addSubview(close)
+            NSLayoutConstraint.activate([
+                close.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+                close.topAnchor.constraint(equalTo: topAnchor),
+                close.bottomAnchor.constraint(equalTo: bottomAnchor),
+                close.widthAnchor.constraint(equalToConstant: Self.closeSpace)
+            ])
+            closeButton = close
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private static func width(_ s: String, _ font: UIFont) -> CGFloat { ceil((s as NSString).size(withAttributes: [.font: font]).width) + 1 }
+
+    private func chrome(icon: Bool) -> CGFloat {
+        Self.padding + (icon ? Self.iconSpace : 0) + (closeButton == nil ? Self.padding : Self.closeSpace + 2)
+    }
+
+    /// The width that shows everything on one line (or a title and its detail in full).
+    private(set) lazy var naturalWidth: CGFloat = {
+        let text = detail.map { max(Self.width(title, Self.titleFont), Self.width($0, Self.detailFont)) } ?? Self.width(title, Self.oneLineFont)
+        return text + chrome(icon: hasIcon)
+    }()
+
+    /// Lays the text out in at most `width` points and returns the width used.
+    @discardableResult
+    func fit(width limit: CGFloat) -> CGFloat {
+        // In a tight spot the words matter more than the icon.
+        let icon = hasIcon && limit >= 150
+        iconView.isHidden = !icon
+        textLeading.constant = Self.padding + (icon ? Self.iconSpace : 0)
+        let room = max(40, limit - chrome(icon: icon))
+        var text: CGFloat
+        var twoLines = detail != nil
+        titleLabel.numberOfLines = 1
+        if let detail {
+            titleLabel.font = Self.titleFont
+            text = max(Self.width(title, Self.titleFont), Self.width(detail, Self.detailFont))
+        } else {
+            titleLabel.font = Self.oneLineFont
+            text = Self.width(title, Self.oneLineFont)
+            if text > room {
+                twoLines = true
+                titleLabel.font = Self.wrappedFont
+                titleLabel.numberOfLines = 2
+                // Just wide enough for two even lines when there is room to spare.
+                text = Self.width(title, Self.wrappedFont) * 0.5 + 24
+            }
+        }
+        text = min(room, ceil(text))
+        let width = text + chrome(icon: icon)
+        widthConstraint.constant = width
+        heightConstraint.constant = twoLines ? 30 : 23
+        layer.cornerRadius = twoLines ? 9 : 11.5
+        return width
     }
 }
 

@@ -187,6 +187,65 @@ final class FastTypingTests: XCTestCase {
         print(lines.joined(separator: "\n"))
     }
 
+    /// Typing with months of learned words and learning switched on, the way the keyboard is really used:
+    /// no key may take long enough to be felt.
+    func testKeysStayQuickWithALongHistory() {
+        let defaults = KeyFlowConstants.sharedDefaults
+        let keys = [KeyFlowConstants.personalDictStorageKey, KeyFlowConstants.personalBigramsStorageKey]
+        let saved = keys.map { defaults.data(forKey: $0) }
+        defer { for (k, v) in zip(keys, saved) { if let v { defaults.set(v, forKey: k) } else { defaults.removeObject(forKey: k) } } }
+        LexiconStore.shared.ensureLoaded()
+        let top = LexiconStore.shared.topWords(limit: 6000).map(\.word)
+        var dict: [String: Int] = [:], pairs: [String: [String: Int]] = [:]
+        for (i, w) in top.prefix(3000).enumerated() { dict[w] = 1 + 3000 / (i + 1) }
+        for w in top.suffix(600) { dict[w + "zo"] = 4 }
+        for i in 0..<5000 { pairs[top[i]] = [top[(i * 7) % 3000]: 3, "zz": 2] }
+        defaults.set(try! JSONEncoder().encode(dict), forKey: keys[0])
+        defaults.set(try! JSONEncoder().encode(pairs), forKey: keys[1])
+
+        let opened = CACurrentMediaTime()
+        let session = TypingSession(lag: .time(0.08)) { _ in
+            var s = TypingSession.testSettings()
+            s.personalVocabularyLearningEnabled = true
+            s.learnFromManualCorrectionsEnabled = true
+            s.learnWritingStyleEnabled = true
+            s.perFieldMemoryEnabled = true
+            KeyFlowSettingsStore.shared.settings = s
+        }
+        let opening = (CACurrentMediaTime() - opened) * 1000
+        for line in ["I think teh keyboardis feelign slow today  ", "Can you pickup somemilk onthe way home  ", "Its strugglng toseparate words it seems  ",
+                     "We shouldprobably leave a little earlier  ", "Thanksfor helping me withthe move yesterday  "] {
+            session.driver.type(line)
+            session.driver.pause(0.4)
+        }
+        let typical = session.driver.handlerMs.sorted()
+        #if DEBUG
+        let limit = 8.0
+        #else
+        let limit = 3.0
+        #endif
+        // 95% of keys; the old engine took 5.5 ms here in a Release build.
+        XCTAssertLessThan(typical[typical.count * 95 / 100], limit, "Typing got slow with a long history")
+        let bar = session.clock.durations["keyboard"] ?? []
+        print("PERF open \(String(format: "%.1f", opening)) ms\nPERF keys " + stats(session.driver.handlerMs) + "\nPERF bar " + stats(bar))
+        for e in session.driver.slowest.sorted(by: { $0.ms > $1.ms }).prefix(12) { print(String(format: "PERF slow %.1f ms %@", e.ms, e.what)) }
+        let again = CACurrentMediaTime()
+        let second = TypingSession(lag: .none)
+        print(String(format: "PERF reopen %.1f ms", (CACurrentMediaTime() - again) * 1000), second.proxy.document)
+        print("PERF text \(session.proxy.document)")
+        print("PERF breakdown \(Self.barBreakdown(session.vc))")
+    }
+
+    static func barBreakdown(_ vc: TestKeyboardViewController) -> String {
+        var a: [Double] = [], b: [Double] = []
+        for _ in 0..<40 {
+            let t0 = CACurrentMediaTime(); _ = vc.buildTopBarState()
+            let t1 = CACurrentMediaTime(); vc.refreshTopBarNow()
+            a.append((t1 - t0) * 1000); b.append((CACurrentMediaTime() - t1) * 1000)
+        }
+        return String(format: "state %.2f ms, state+render %.2f ms", a.sorted()[20], b.sorted()[20])
+    }
+
     /// Shift and layer changes happen mid-burst (auto-capitals, "123" for punctuation): they must be cheap.
     func testShiftAndLayerSwitchCost() {
         let session = TypingSession(lag: .none)

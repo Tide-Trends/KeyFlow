@@ -54,6 +54,8 @@ public final class KeyboardCanvasView: UIView {
 
     /// Resolves a normalized tap location (plus the physical keycap hit) to the intended letter (adaptive hitboxes).
     public var adaptiveCharacterResolver: ((CGPoint, Character) -> Character?)?
+    /// The letter a tap on the top rim of the space bar was meant for, or nil when it was a space.
+    public var spaceBarLetterResolver: ((CGPoint) -> Character?)?
 
     private var geometries: [KeyGeometry] = []
     private var keyCapViews: [String: KeyCapView] = [:]
@@ -741,7 +743,9 @@ public final class KeyboardCanvasView: UIView {
             var ch = raw
             // Use touch-down point for taps so thumb roll-off on edge keys (like p -> o) never skews the tap.
             let tapPoint = track.points.first ?? point
-            let norm = normalize(tapPoint)
+            // Outside the key's own column (beside A or L) the tap counts as one on the key's edge:
+            // measured from where it really was, it would look closer to a key of another row.
+            let norm = normalize(CGPoint(x: min(max(tapPoint.x, g.frame.minX - 4), g.frame.maxX + 4), y: tapPoint.y))
             let isLetter = raw.count == 1 && raw.first!.isLetter
             if !isNumericKeypad && layerMode == .letters && isLetter, let rawChar = raw.lowercased().first,
                let resolved = adaptiveCharacterResolver?(norm, rawChar) {
@@ -764,6 +768,13 @@ public final class KeyboardCanvasView: UIView {
             break
         case .space:
             feedback()
+            if layerMode == .letters, let start = track.points.first, start.y < g.frame.minY + 3 {
+                let norm = normalize(start)
+                if let letter = spaceBarLetterResolver?(norm) {
+                    delegate?.canvasDidTapCharacter(shiftState != .off ? letter.uppercased() : String(letter), normalizedPoint: norm)
+                    return
+                }
+            }
             delegate?.canvasDidTapSpace()
         case .returnKey:
             guard returnKeyEnabled else { return }
@@ -865,7 +876,14 @@ public final class KeyboardCanvasView: UIView {
         }
         // The keypad's empty cell (bottom-left on a number pad) must not type the nearest digit.
         if isNumericKeypad { return nil }
-        return geometries.min { hypot($0.frame.midX - point.x, $0.frame.midY - point.y) < hypot($1.frame.midX - point.x, $1.frame.midY - point.y) }
+        // Otherwise the nearest key of the row under the finger: the empty strip beside A belongs to A all
+        // the way down, not to Q or Shift. In a gap between a letter and Shift or Delete the letter gets
+        // a little more, since an unwanted Delete or Shift costs more than an unwanted letter.
+        func distance(_ g: KeyGeometry) -> (row: CGFloat, side: CGFloat) {
+            let dx = max(0, g.frame.minX - point.x, point.x - g.frame.maxX), dy = max(0, g.frame.minY - point.y, point.y - g.frame.maxY)
+            return (dy.rounded(), dx + (g.key.kind == .shift || g.key.kind == .backspace ? 4 : 0))
+        }
+        return geometries.min { distance($0) < distance($1) }
     }
 
     /// Maps view coordinates into the normalized letter area shared by the touch model and swipe decoder.

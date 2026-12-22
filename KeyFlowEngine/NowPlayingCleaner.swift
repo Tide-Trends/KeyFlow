@@ -191,6 +191,19 @@ public final class NowPlayingCleaner {
         return combined
     }
 
+    /// The song as the bar shows it: the title without "(feat. …)" or "- Remastered", and the artist when
+    /// it is part of what gets inserted. Names keep their capitals and punctuation, so they stay readable.
+    public static func display(title: String, artist: String, settings: KeyFlowSettings) -> (title: String, artist: String?) {
+        var s = settings
+        s.nowPlayingLowercaseOutput = false
+        s.nowPlayingStripPunctuationAndApostrophes = false
+        s.nowPlayingIncludeArtist = false
+        s.nowPlayingStripByWord = false
+        let clean = format(title: title, settings: s)
+        let by = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (clean.isEmpty ? title : clean, settings.nowPlayingIncludeArtist && !by.isEmpty ? by : nil)
+    }
+
     private static func stripBalancedDelimiters(_ input: String, open: Character, close: Character) -> String {
         var output = ""
         var depth = 0

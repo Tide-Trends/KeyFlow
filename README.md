@@ -27,7 +27,8 @@ A replacement keyboard for iPhone that fixes more of your typos, understands the
 - Judges typos by how close your taps were to each key, not just by spelling
 - Reads the sentence: by/buy, no/know, there/their, to/too, of/off
 - Goes back to the previous word when the next one makes the right choice clear
-- Catches missed spaces, doubled and left-out letters, missing apostrophes, and numbers hit instead of letters (`2ater` → water)
+- Moves a space that landed in the wrong place (`ont he` → on the, `tomor row` → tomorrow, `goi g` → going) and splits words that ran together (`isnotfixing` → is not fixing)
+- Catches doubled and left-out letters, missing apostrophes, and numbers hit instead of letters (`2ater` → water)
 
 **Stays out of your way**
 - Leaves a word alone once you've fixed it yourself, and never corrects pasted text
@@ -99,6 +100,7 @@ They show up as you type, and nothing changes until you tap one.
 
 ### Clipboard and snippets
 - Clipboard history with pins
+- What you copied sits in the bar: long text on two lines, links as site and page. Hold it to read all of it.
 - A paste button when a field is empty
 - Hold the clipboard button to copy or paste right away
 - Tracking tags are removed from links you paste
@@ -112,7 +114,7 @@ They show up as you type, and nothing changes until you tap one.
 
 ### Emoji, music and numbers
 - **Emoji:** search on the full keyboard, and hold a suggested emoji to change the default for that word
-- **Now Playing:** insert the current song as a clean search
+- **Now Playing:** tap the song to insert it as a clean search, or hold it for only the title or the artist, or to hide it
 - **Number pad:** full size, with math
 
 | Emoji | Number pad |

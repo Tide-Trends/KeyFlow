@@ -80,6 +80,8 @@ public final class SpatialAutocorrectEngine {
     private var charConfusionCounts: [String: Int] = [:]
     private var rejectedCorrections: [String: Set<String>] = [:]
     private var checkerCache: [String: Bool] = [:]
+    /// Your words, arranged for quick lookups while you type. Rebuilt after the set of words changes.
+    private var vocabularyIndex: (own: [(word: String, codes: [UInt8])], sorted: [String])?
     private var pendingSaves = 0
     private let bigrams = BigramStore.shared
     /// Neighbouring words for the lookup in progress (the word before, and the word after when re-reading).
@@ -113,8 +115,6 @@ public final class SpatialAutocorrectEngine {
     /// and how fast that cost grows as the tap looks less like its neighbour.
     private static let brushedLetterCost = 1.5
     private static let brushSlope = 1.4
-    /// Score cost of splitting a word into two that are not known to follow each other.
-    private static let unseenPairCost = 2.0
     /// Score cost of a thumb falling short of the space bar, before the tap position is weighed in.
     private static let spaceBarMissCost = 1.2
     /// Bottom-row keys that sit directly above the space bar.
@@ -149,6 +149,13 @@ public final class SpatialAutocorrectEngine {
         }
         self.baseSubTable = table
         loadUserData()
+    }
+
+    /// The system spell checker takes a moment to start; doing it ahead of time keeps the first typo quick.
+    public static func warmUpSpellChecker() {
+        DispatchQueue.global(qos: .utility).async {
+            _ = UITextChecker().rangeOfMisspelledWord(in: "tgek", range: NSRange(location: 0, length: 4), startingAt: 0, wrap: false, language: "en_US")
+        }
     }
 
     // MARK: - Adaptive hitboxes
@@ -337,7 +344,7 @@ public final class SpatialAutocorrectEngine {
         if candidate.reason == "context" { return c.count >= 2 && t.count >= 2 }
         switch candidate.reason {
         case "contraction", "direct-override", "snippet", "number-row": return true
-        case "missed-space-split": return abs(c.count - 1 - t.count) <= 1
+        case "missed-space-split": return true // Weighed against the letters typed when the split was made.
         case "learned-miss" where learnedCorrections[t]?.isManual == true || !isValidWord(t): return true
         default: break
         }
@@ -510,36 +517,9 @@ public final class SpatialAutocorrectEngine {
         if settings.autocorrectEnabled {
             let budget = editBudget(length: typedCodes.count, settings: settings) * (midSentenceProperNoun ? 0.6 : 1.0)
             let samples = (slip == nil && settings.spatialKeyProximityEnabled && touchSamples.count == typedCodes.count) ? touchSamples : []
-            // One table lookup per cell instead of recomputing touch likelihoods inside the search.
-            var subTable = [Double](repeating: 0, count: typedCodes.count * 27)
-            for i in 0..<typedCodes.count {
-                for code in 0..<27 {
-                    subTable[i * 27 + code] = substitutionCost(typed: typedCodes, index: i, candidate: UInt8(code), samples: samples)
-                }
-            }
-            // A stray extra letter is a repeat or a brush of the key beside the one before or after it;
-            // a clean tap on a key far from both was almost certainly meant.
-            let extraCosts = (0..<typedCodes.count).map { i -> Double in
-                if i > 0 && typedCodes[i] == typedCodes[i - 1] { return 0.9 }
-                if typedCodes[i] == LexiconStore.apostropheCode { return 0.3 }
-                var brush = Double.infinity
-                for j in [i - 1, i + 1] where j >= 0 && j < typedCodes.count && typedCodes[j] != LexiconStore.apostropheCode {
-                    brush = min(brush, baseSubTable[Int(typedCodes[i]) * 27 + Int(typedCodes[j])])
-                }
-                return max(Self.brushedLetterCost, min(Self.strayLetterCost, Self.brushedLetterCost + (brush - 1.4) * Self.brushSlope))
-            }
-            let matches = lexicon.search(
-                typed: typedCodes,
-                budget: budget,
-                subCost: { i, code in subTable[i * 27 + Int(code)] },
-                insertCost: { _, code, prevCode in
-                    if code == LexiconStore.apostropheCode { return 0.12 }
-                    if let p = prevCode, p == code { return 0.9 }
-                    return Self.omittedLetterCost
-                },
-                deleteCost: { i in extraCosts[i] },
-                transposeCost: 1.0
-            )
+            let table = editTable(typedCodes, samples: samples)
+            // Words more than this far below the best one can't be lifted back up by the sentence or your habits.
+            let matches = lexicon.search(typed: typedCodes, table: table, budget: budget, slack: 15)
             for match in matches where match.word != lower {
                 if isRejected(typed: lower, correction: match.word) { continue }
                 // Real words are never "fixed" just by adding an apostrophe (its, were, well).
@@ -564,9 +544,8 @@ public final class SpatialAutocorrectEngine {
             }
 
             // Personal words you use often (not in the lexicon).
-            for (word, count) in personalDict where count >= Self.personalWordThreshold && lexicon.logProb(word) == nil {
-                guard abs(word.count - lower.count) <= 2, word != lower, !word.contains(where: \.isNumber) else { continue }
-                let cost = spatialDamerauLevenshtein(typed: Array(core), touchSamples: samples, candidate: Array(word))
+            for (word, codes) in vocabulary().own where abs(codes.count - typedCodes.count) <= 2 && word != lower {
+                let cost = editDistance(typedCodes, codes, taps: tapLikelihoods(samples), limit: budget)
                 guard cost <= budget else { continue }
                 let s = languageScore(word, context: context) - cost * Self.channelWeight
                 if (scored[word]?.score ?? -.infinity) < s { scored[word] = (s, cost, slip == nil ? "personal" : fixReason) }
@@ -584,42 +563,22 @@ public final class SpatialAutocorrectEngine {
                 }
             }
 
-            // 5. Missed space ("inthe" -> "in the").
-            if slip == nil && settings.autoSplitMissedSpacesEnabled && !typedValid && lower.count >= 4,
-               let split = bestMissedSpaceSplit(lower, prev: prevClean),
-               !isRejected(typed: lower, correction: split.phrase) {
-                if (scored[split.phrase]?.score ?? -.infinity) < split.score {
-                    scored[split.phrase] = (split.score, 1.0, "missed-space-split")
+            // 5. Missed spaces: the letters read as two or more words, any of which may be mistyped, where
+            // the space bar wasn't pressed ("inthe") or the key above it was hit ("youbare").
+            if slip == nil, settings.autoSplitMissedSpacesEnabled, !typedStrong, typedCodes.count >= 3,
+               !typedCodes.contains(LexiconStore.apostropheCode) || typedCodes.count >= 5 {
+                let single = scored.filter { $0.key != lower }.map(\.value.score).max() ?? -.infinity
+                if let split = splitIntoWords(typedCodes, table: table, samples: samples, toBeat: single),
+                   !isRejected(typed: lower, correction: split.phrase) {
+                    scored[split.phrase] = (split.score, split.cost, "missed-space-split")
                 }
             }
-
-            // 5b. The thumb fell short of the space bar and hit the key above it ("youbare" -> "you are").
-            if slip == nil && settings.autoSplitMissedSpacesEnabled && !typedValid && typedCodes.count >= 4,
-               let split = bestSpaceBarMissSplit(typedCodes, samples: samples, settings: settings),
-               !isRejected(typed: lower, correction: split.phrase),
-               split.exact || split.score > (scored.values.map(\.score).max() ?? -.infinity) + 2 {
-                if (scored[split.phrase]?.score ?? -.infinity) < split.score {
-                    scored[split.phrase] = (split.score, split.exact ? 1.0 : 2.0, "missed-space-split")
-                }
-            }
-
-            // 6. Missed space where the halves are also mistyped ("shoikdbe" -> "should be").
-            if slip == nil && settings.autoSplitMissedSpacesEnabled && !typedValid && typedCodes.count >= 5 {
-                let bestSingle = scored.values.map(\.score).max() ?? -.infinity
-                var bestPhrase: (String, Double)?
-                for i in 2...(typedCodes.count - 2) {
-                    let leftCodes = Array(typedCodes[..<i]), rightCodes = Array(typedCodes[i...])
-                    let leftSamples = samples.isEmpty ? [] : Array(samples[..<i])
-                    let rightSamples = samples.isEmpty ? [] : Array(samples[i...])
-                    guard let l = bestMatch(codes: leftCodes, samples: leftSamples, settings: settings),
-                          let r = bestMatch(codes: rightCodes, samples: rightSamples, settings: settings) else { continue }
-                    if l.cost == 0 && r.cost == 0 { continue }
-                    var s = l.lp + r.lp - (l.cost + r.cost) * Self.channelWeight - 1.0
-                    if let lift = bigrams.lift(l.word, r.word) { s += min(5, max(-1.5, lift)) } else { s -= 2.5 }
-                    if bestPhrase == nil || s > bestPhrase!.1 { bestPhrase = ("\(displayForm(l.word)) \(r.word)", s) }
-                }
-                if let p = bestPhrase, p.1 > bestSingle + 4, p.1 > -30, !isRejected(typed: lower, correction: p.0) {
-                    scored[p.0.lowercased() == p.0 ? p.0 : p.0] = (p.1, 2.0, "missed-space-split")
+            // A long word with several slips in it ("audotoxrrect") is still recognizable when nothing else fits.
+            if slip == nil, !typedValid, typedCodes.count >= 8, (scored.values.map(\.score).max() ?? -.infinity) < -26 {
+                for match in lexicon.search(typed: typedCodes, table: table, budget: budget * 1.5, slack: 8, maxResults: 5)
+                where scored[match.word] == nil && !isRejected(typed: lower, correction: match.word) {
+                    let s = languageScore(match.word, context: context) - match.cost * Self.channelWeight - shapePenalty(typed: core, candidate: match.word)
+                    scored[match.word] = (s, match.cost, fixReason)
                 }
             }
         }
@@ -724,8 +683,7 @@ public final class SpatialAutocorrectEngine {
             var pool = Set(lexicon.completions(prefix: core, limit: lower.count >= 2 ? 5 : 3).map(\.word))
             if slip == nil {
                 pool.formUnion(predictedNextWords(prevClean).filter { $0.hasPrefix(lower) })
-                let mine = personalDict.filter { $0.value >= 2 && $0.key.count > lower.count && $0.key.hasPrefix(lower) }
-                pool.formUnion(mine.sorted { $0.value > $1.value }.prefix(4).map(\.key))
+                pool.formUnion(ownCompletions(of: lower))
                 for (w, name) in contactNames where w.count > lower.count && w.hasPrefix(lower) && lexicon.logProb(w) == nil {
                     pool.insert(w)
                     displayOverride[w] = name
@@ -1097,6 +1055,7 @@ public final class SpatialAutocorrectEngine {
 
         if settings.personalVocabularyLearningEnabled {
             personalDict[lower, default: 0] += 1
+            if let n = personalDict[lower], n == 2 || n == Self.personalWordThreshold { vocabularyIndex = nil }
             if personalDict[lower] == Self.personalWordThreshold && lexicon.logProb(lower) == nil { vocabularyVersion += 1 }
             let raw = previousWord?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let startsSentence = raw.isEmpty || raw.last.map { ".!?".contains($0) } == true
@@ -1176,6 +1135,7 @@ public final class SpatialAutocorrectEngine {
         personalDict[lower] = max(personalDict[lower] ?? 0, Self.personalWordThreshold)
         learnedCorrections.removeValue(forKey: lower)
         vocabularyVersion += 1
+        vocabularyIndex = nil
         saveUserData()
     }
 
@@ -1196,6 +1156,7 @@ public final class SpatialAutocorrectEngine {
             }
         }
         vocabularyVersion += 1
+        vocabularyIndex = nil
         saveUserData()
     }
 
@@ -1258,31 +1219,11 @@ public final class SpatialAutocorrectEngine {
         scheduleSave()
     }
 
-    /// Best dictionary word for a run of typed letters (used for the halves of a missed-space split).
-    private func bestMatch(codes: [UInt8], samples: [TouchSample], settings: KeyFlowSettings) -> (word: String, cost: Double, lp: Double)? {
-        guard codes.count <= LexiconStore.maxSearchLength else { return nil }
-        let budget = codes.count <= 2 ? 0.0 : editBudget(length: codes.count, settings: settings) * 0.7
-        var table = [Double](repeating: 0, count: codes.count * 27)
-        for i in 0..<codes.count { for c in 0..<27 { table[i * 27 + c] = substitutionCost(typed: codes, index: i, candidate: UInt8(c), samples: samples) } }
-        let matches = lexicon.search(
-            typed: codes, budget: budget, maxResults: 20,
-            subCost: { i, c in table[i * 27 + Int(c)] },
-            insertCost: { _, c, p in c == LexiconStore.apostropheCode ? 0.12 : (p == c ? 0.9 : Self.omittedLetterCost) },
-            deleteCost: { i in i > 0 && codes[i] == codes[i - 1] ? 0.9 : 2.3 },
-            transposeCost: 1.0
-        )
-        var best: (String, Double, Double)?
-        for m in matches where m.word.count > 1 || m.word == "a" || m.word == "i" {
-            if best == nil || m.logProb - m.cost * Self.channelWeight > best!.2 - best!.1 * Self.channelWeight { best = (m.word, m.cost, m.logProb) }
-        }
-        return best.map { ($0.0, $0.1, $0.2) }
-    }
-
     /// Whether changing `typo` into `correction` looks like fixing a slip (one or two small edits),
     /// rather than swapping in an unrelated word.
     public func isPlausibleFix(typo: String, correction: String) -> Bool {
         guard abs(typo.count - correction.count) <= 2 else { return false }
-        let budget = typo.count <= 3 ? 2.4 : (typo.count <= 5 ? 3.8 : 5.0)
+        let budget = typo.count <= 3 ? 2.4 : (typo.count <= 5 ? 3.8 : (typo.count <= 8 ? 5.0 : 8.0))
         return spatialDamerauLevenshtein(typed: Array(typo), touchSamples: [], candidate: Array(correction.lowercased())) <= budget
     }
 
@@ -1326,8 +1267,9 @@ public final class SpatialAutocorrectEngine {
         touchModel.reload()
     }
 
+    /// Writes what was learned since the last save, before the keyboard closes.
     public func flush() {
-        saveUserData()
+        if pendingSaves > 0 { saveUserData(wait: true) } else { Self.saveQueue.sync {} }
         touchModel.save()
     }
 
@@ -1336,6 +1278,8 @@ public final class SpatialAutocorrectEngine {
     }
 
     public func clearPersonalDictionary() {
+        // A save still being written would bring the cleared words back.
+        Self.saveQueue.sync {}
         protectedWords.removeAll()
         personalDict.removeAll()
         personalBigrams.removeAll()
@@ -1347,6 +1291,7 @@ public final class SpatialAutocorrectEngine {
         ranker.reset()
         acceptedTrail.removeAll()
         vocabularyVersion += 1
+        vocabularyIndex = nil
         recentRankings.removeAll()
         for key in [KeyFlowConstants.personalDictStorageKey, KeyFlowConstants.personalBigramsStorageKey,
                     KeyFlowConstants.learnedCorrectionsStorageKey, KeyFlowConstants.charConfusionStorageKey,
@@ -1387,6 +1332,33 @@ public final class SpatialAutocorrectEngine {
         return valid
     }
 
+    /// `own`: words you use that the dictionary doesn't have. `sorted`: all words you've used at least twice.
+    private func vocabulary() -> (own: [(word: String, codes: [UInt8])], sorted: [String]) {
+        if let v = vocabularyIndex { return v }
+        var own: [(word: String, codes: [UInt8])] = [], sorted: [String] = []
+        for (w, n) in personalDict where n >= 2 {
+            sorted.append(w)
+            if n >= Self.personalWordThreshold, lexicon.logProb(w) == nil, let codes = LexiconStore.encode(w) { own.append((w, codes)) }
+        }
+        sorted.sort()
+        // Until the word list has loaded every word looks like one of your own.
+        if lexicon.isLoaded { vocabularyIndex = (own, sorted) }
+        return (own, sorted)
+    }
+
+    /// Your most used words that start with what you've typed.
+    private func ownCompletions(of prefix: String) -> [String] {
+        let words = vocabulary().sorted
+        var lo = 0, hi = words.count
+        while lo < hi { let mid = (lo + hi) / 2; if words[mid] < prefix { lo = mid + 1 } else { hi = mid } }
+        var out: [(String, Int)] = []
+        while lo < words.count, words[lo].hasPrefix(prefix) {
+            if words[lo] != prefix { out.append((words[lo], personalDict[words[lo]] ?? 0)) }
+            lo += 1
+        }
+        return out.sorted { $0.1 > $1.1 }.prefix(4).map(\.0)
+    }
+
     // MARK: - Channel model
 
     public func keyDistance(_ a: Character, _ b: Character) -> Double {
@@ -1398,14 +1370,42 @@ public final class SpatialAutocorrectEngine {
         a == b ? 0 : keyDistanceMatrix[Int(a)][Int(b)]
     }
 
-    private func substitutionCost(typed: [UInt8], index i: Int, candidate code: UInt8, samples: [TouchSample]) -> Double {
+    /// How well each tap of the word fits each letter, kept for the lookups that follow with the same taps.
+    private var tapCache: (samples: [TouchSample], version: Int, table: [Double])?
+
+    private func tapLikelihoods(_ samples: [TouchSample]) -> [Double] {
+        if samples.isEmpty { return [] }
+        if let c = tapCache, c.version == touchModel.version, c.samples == samples { return c.table }
+        let table = touchModel.logLikelihoods(of: samples.map(\.normalizedPoint))
+        tapCache = (samples, touchModel.version, table)
+        return table
+    }
+
+    /// Everything the dictionary search needs to know about the taps, worked out once per lookup.
+    private func editTable(_ codes: [UInt8], samples: [TouchSample]) -> LexiconStore.EditTable {
+        let taps = tapLikelihoods(samples)
+        var sub = [Double](repeating: 0, count: codes.count * 27)
+        for i in codes.indices { for c in 0..<27 { sub[i * 27 + c] = substitutionCost(typed: codes, index: i, candidate: UInt8(c), taps: taps) } }
+        // A stray extra letter is a repeat or a brush of the key beside the one before or after it;
+        // a clean tap on a key far from both was almost certainly meant.
+        let extra = codes.indices.map { i -> Double in
+            if i > 0 && codes[i] == codes[i - 1] { return 0.9 }
+            if codes[i] == LexiconStore.apostropheCode { return 0.3 }
+            var brush = Double.infinity
+            for j in [i - 1, i + 1] where j >= 0 && j < codes.count && codes[j] != LexiconStore.apostropheCode {
+                brush = min(brush, baseSubTable[Int(codes[i]) * 27 + Int(codes[j])])
+            }
+            return max(Self.brushedLetterCost, min(Self.strayLetterCost, Self.brushedLetterCost + (brush - 1.4) * Self.brushSlope))
+        }
+        return LexiconStore.EditTable(sub: sub, extra: extra, omitted: Self.omittedLetterCost, weight: Self.channelWeight)
+    }
+
+    private func substitutionCost(typed: [UInt8], index i: Int, candidate code: UInt8, taps: [Double]) -> Double {
         let typedCode = typed[i]
         let idx = Int(typedCode) * 27 + Int(code)
         var cost: Double
-        if i < samples.count && code != LexiconStore.apostropheCode && typedCode != LexiconStore.apostropheCode {
-            let p = samples[i].normalizedPoint
-            let delta = touchModel.logLikelihood(of: p, for: LexiconStore.character(for: typedCode))
-                - touchModel.logLikelihood(of: p, for: LexiconStore.character(for: code))
+        if i * 27 < taps.count && code != LexiconStore.apostropheCode && typedCode != LexiconStore.apostropheCode {
+            let delta = taps[i * 27 + Int(typedCode)] - taps[i * 27 + Int(code)]
             // True likelihood ratio of the touch, in the same units as the language score.
             cost = min(Self.substitutionCap, max(0.1, delta / Self.channelWeight))
         } else {
@@ -1429,14 +1429,12 @@ public final class SpatialAutocorrectEngine {
     /// closer to another key, the typed word itself is less certain than it looks.
     private func typedChannelCost(_ word: String, samples: [TouchSample]) -> Double {
         guard !samples.isEmpty else { return 0 }
+        guard let codes = LexiconStore.encode(word) else { return 0 }
+        let taps = tapLikelihoods(samples)
         var cost = 0.0
-        for (sample, ch) in zip(samples, word) {
-            let llTyped = touchModel.logLikelihood(of: sample.normalizedPoint, for: ch)
-            var best = llTyped
-            for key in AppleKeyboardLayout.normalizedQWERTYCenters.keys {
-                best = max(best, touchModel.logLikelihood(of: sample.normalizedPoint, for: key))
-            }
-            cost += min(2.6, (best - llTyped) / Self.channelWeight)
+        for i in 0..<min(codes.count, samples.count) where codes[i] < 26 {
+            let row = taps[(i * 27)..<(i * 27 + 26)]
+            cost += min(2.6, ((row.max() ?? 0) - taps[i * 27 + Int(codes[i])]) / Self.channelWeight)
         }
         return cost
     }
@@ -1446,26 +1444,35 @@ public final class SpatialAutocorrectEngine {
         guard let t = LexiconStore.encode(String(typed)), let c = LexiconStore.encode(String(candidate)) else {
             return Double(max(typed.count, candidate.count))
         }
+        return editDistance(t, c, taps: tapLikelihoods(touchSamples.count == t.count ? touchSamples : []), limit: .infinity)
+    }
+
+    /// Stops early (returning infinity) once the distance is sure to be over `limit`.
+    private func editDistance(_ t: [UInt8], _ c: [UInt8], taps: [Double], limit: Double) -> Double {
         let m = t.count, n = c.count
         if m == 0 { return Double(n) * 0.9 }
         if n == 0 { return Double(m) * 0.9 }
-        var dp = Array(repeating: Array(repeating: 0.0, count: n + 1), count: m + 1)
-        for i in 0...m { dp[i][0] = Double(i) * 0.9 }
-        for j in 0...n { dp[0][j] = Double(j) * 0.9 }
-        let samples = touchSamples.count == m ? touchSamples : []
+        var older = [Double](repeating: 0, count: n + 1), above = (0...n).map { Double($0) * 0.9 }
+        var row = older
+        var aboveMin = 0.0
         for i in 1...m {
+            row[0] = Double(i) * 0.9
+            var rowMin = row[0]
             for j in 1...n {
-                let sub = t[i - 1] == c[j - 1] ? 0 : substitutionCost(typed: t, index: i - 1, candidate: c[j - 1], samples: samples)
+                let sub = t[i - 1] == c[j - 1] ? 0 : substitutionCost(typed: t, index: i - 1, candidate: c[j - 1], taps: taps)
                 let del = (i >= 2 && t[i - 1] == t[i - 2]) ? 0.9 : 2.3
                 let ins = (j >= 2 && c[j - 1] == c[j - 2]) ? 0.9 : (c[j - 1] == LexiconStore.apostropheCode ? 0.12 : Self.omittedLetterCost)
-                var best = min(dp[i - 1][j] + del, min(dp[i][j - 1] + ins, dp[i - 1][j - 1] + sub))
-                if i > 1 && j > 1 && t[i - 1] == c[j - 2] && t[i - 2] == c[j - 1] {
-                    best = min(best, dp[i - 2][j - 2] + 1.0)
-                }
-                dp[i][j] = best
+                var best = min(above[j] + del, min(row[j - 1] + ins, above[j - 1] + sub))
+                if i > 1 && j > 1 && t[i - 1] == c[j - 2] && t[i - 2] == c[j - 1] { best = min(best, older[j - 2] + 1.0) }
+                row[j] = best
+                rowMin = min(rowMin, best)
             }
+            if rowMin > limit && aboveMin > limit { return .infinity }
+            aboveMin = rowMin
+            swap(&older, &above)
+            swap(&above, &row)
         }
-        return dp[m][n]
+        return above[n]
     }
 
     // MARK: - Language model
@@ -1580,25 +1587,6 @@ public final class SpatialAutocorrectEngine {
         return dist
     }
 
-    private func bestMissedSpaceSplit(_ word: String, prev: [String]) -> (phrase: String, score: Double)? {
-        let chars = Array(word)
-        var best: (String, Double)?
-        for i in 1..<chars.count {
-            let left = String(chars[..<i]), right = String(chars[i...])
-            if left.count == 1 && left != "a" && left != "i" { continue }
-            if right.count == 1 && right != "a" && right != "i" { continue }
-            guard let l1 = lexicon.logProb(left), let l2 = lexicon.logProb(right), l1 > -11.5, l2 > -11.5 else { continue }
-            var s = l1 + l2 - 1.6
-            if let b = LexiconData.bigrams[left]?.first(where: { $0.0 == right })?.1 { s += b * 0.8 }
-            // Two words that are never seen together ("the ate") are a poor reading of a missing space.
-            else if bigrams.isLoaded, bigrams.lift(left, right) == nil { s -= Self.unseenPairCost }
-            if let p = prev.last, let b = LexiconData.bigrams[p]?.first(where: { $0.0 == left })?.1 { s += b * 0.5 }
-            let phrase = "\(left == "i" ? "I" : left) \(right)"
-            if best == nil || s > best!.1 { best = (phrase, s) }
-        }
-        return best
-    }
-
     /// How much less likely the tap that typed `code` is as that letter than as a short reach for the
     /// space bar below it, plus the base cost of such a miss. Nil for keys that aren't above the space bar.
     private func spaceBarMissPenalty(code: UInt8, sample: TouchSample?) -> Double? {
@@ -1611,38 +1599,263 @@ public final class SpatialAutocorrectEngine {
         return Self.spaceBarMissCost + max(0, min(5, 0.5 * (asSpace * asSpace - asLetter * asLetter)))
     }
 
-    /// Reads one bottom-row letter inside the word as a missed space bar: the letters on either side
-    /// must be two words that are known to follow each other. One side may itself be mistyped.
-    private func bestSpaceBarMissSplit(_ codes: [UInt8], samples: [TouchSample], settings: KeyFlowSettings)
-        -> (phrase: String, score: Double, exact: Bool)? {
-        var best: (phrase: String, score: Double, exact: Bool)?
-        func exactWord(_ part: ArraySlice<UInt8>) -> (word: String, cost: Double, lp: Double)? {
-            let w = String(part.map { LexiconStore.character(for: $0) })
-            if w.count == 1 && w != "a" && w != "i" { return nil }
-            if w.count == 2 && !isRealTwoLetter(w) { return nil }
-            guard let lp = lexicon.logProb(w), lp > -11.5 else { return nil }
-            return (w, 0, lp)
+    /// What a missing space costs, before the words around it are weighed in.
+    private static let missingSpaceCost = 1.2
+    /// Cost of two words that aren't known to follow each other.
+    private static let unknownPairCost = 0.7
+    /// Most edit cost one word of a split may have, by how many letters it covers.
+    private static func segmentBudget(_ letters: Int) -> Double {
+        switch letters {
+        case 1: return 1.0
+        case 2: return 1.5
+        case 3: return 2.6
+        case 4...5: return 3.0
+        default: return 3.8
         }
-        for i in 1..<(codes.count - 1) {
-            guard let miss = spaceBarMissPenalty(code: codes[i], sample: i < samples.count ? samples[i] : nil) else { continue }
-            let leftCodes = codes[..<i], rightCodes = codes[(i + 1)...]
-            var l = exactWord(leftCodes), r = exactWord(rightCodes)
-            let exact = l != nil && r != nil
-            if !exact {
-                // One mistyped side is still read, as long as the other is a word exactly as typed.
-                guard l != nil || r != nil else { continue }
-                if l == nil, leftCodes.count >= 3 {
-                    l = bestMatch(codes: Array(leftCodes), samples: samples.isEmpty ? [] : Array(samples[..<i]), settings: settings)
-                }
-                if r == nil, rightCodes.count >= 3 {
-                    r = bestMatch(codes: Array(rightCodes), samples: samples.isEmpty ? [] : Array(samples[(i + 1)...]), settings: settings)
+    }
+
+    private struct SplitStep {
+        let score: Double, cost: Double
+        let word: String
+        let end: Int, words: Int, previous: Int
+    }
+
+    /// Reads a run of letters as several words with the spaces between them missed, choosing the words that
+    /// best explain the taps and best fit each other and the sentence (a beam search over every way to cut
+    /// the letters, "isnotfixing" -> "is not fixing"). Nil unless that beats `toBeat`, the best single word.
+    private func splitIntoWords(_ codes: [UInt8], table: LexiconStore.EditTable, samples: [TouchSample], toBeat: Double)
+        -> (phrase: String, score: Double, cost: Double)? {
+        let m = codes.count
+        guard m <= 32 else { return nil }
+        // A run nothing explains well is a name or gibberish: leave it alone.
+        let floor = max(toBeat + 0.2, -(13 + 1.5 * Double(m)))
+        let maxWords = min(6, 1 + m / 2)
+        let beam = 4
+        var steps: [SplitStep] = []
+        var at = [[Int]](repeating: [], count: m + 1)
+
+        func pairFit(_ a: String, _ b: String) -> Double {
+            let x = a.contains("'") ? Self.contextTokens(a).last : a, y = b.contains("'") ? Self.contextTokens(b).first : b
+            if let l = bigrams.lift(x, y) { return max(-1.5, min(5, l)) * 0.9 }
+            return bigrams.isLoaded ? -Self.unknownPairCost : 0
+        }
+        func add(_ s: SplitStep) {
+            var list = at[s.end]
+            if let same = list.firstIndex(where: { steps[$0].word == s.word && steps[$0].words == s.words }) {
+                guard steps[list[same]].score < s.score else { return }
+                list.remove(at: same)
+            }
+            guard list.count < beam || s.score > steps[list[list.count - 1]].score else { return }
+            steps.append(s)
+            let i = list.firstIndex { steps[$0].score < s.score } ?? list.count
+            list.insert(steps.count - 1, at: i)
+            if list.count > beam { list.removeLast() }
+            at[s.end] = list
+        }
+
+        for start in 0..<m {
+            // Where this word can begin: right after another one, or after a letter that was the space bar.
+            var sources: [(step: Int, score: Double, cost: Double)] = []
+            if start == 0 {
+                sources = [(-1, 0, 0)]
+            } else {
+                for i in at[start] where steps[i].words < maxWords { sources.append((i, steps[i].score - Self.missingSpaceCost, 0)) }
+                if start >= 2, let miss = spaceBarMissPenalty(code: codes[start - 1], sample: start - 1 < samples.count ? samples[start - 1] : nil) {
+                    for i in at[start - 1] where steps[i].words < maxWords { sources.append((i, steps[i].score - miss, 0)) }
                 }
             }
-            guard let l, let r, l.lp > -11.5, r.lp > -11.5, let lift = bigrams.lift(l.word, r.word), lift > 0 else { continue }
-            let s = l.lp + r.lp + min(5, lift) - (l.cost + r.cost) * Self.channelWeight - miss - (exact ? 0 : 1)
-            if best == nil || s > best!.score { best = ("\(displayForm(l.word)) \(r.word)", s, exact) }
+            guard let top = sources.map(\.score).max() else { continue }
+            // The best few words for each length of the run.
+            var found = [[(word: Int, cost: Double, score: Double)]](repeating: [], count: m - start + 1)
+            lexicon.segments(typed: codes, from: start, table: table, budget: 3.8, minLogProb: -13.2,
+                             bound: floor - top - 5) { len, word, cost, lp in
+                guard cost <= Self.segmentBudget(len), lp > (len >= 5 ? -13.2 : -11.5) else { return }
+                let s = lp - cost * Self.channelWeight
+                guard s + top + 5 >= floor else { return }
+                if found[len].count < 6 { found[len].append((word, cost, s)) }
+                else if let worst = found[len].indices.min(by: { found[len][$0].score < found[len][$1].score }), found[len][worst].score < s {
+                    found[len][worst] = (word, cost, s)
+                }
+            }
+            var options: [(len: Int, word: String, cost: Double, score: Double)] = []
+            for len in 1..<found.count {
+                for f in found[len] {
+                    let w = lexicon.word(at: f.word)
+                    if w.count == 1 && w != "a" && w != "i" { continue }
+                    if w.count == 2 && !isRealTwoLetter(w) { continue }
+                    let habit = min(1.2, log1p(Double(personalDict[w] ?? 0)) * 0.3)
+                    options.append((len, w, f.cost, f.score - Double(abs(w.count - len) - (w.contains("'") ? 1 : 0)).magnitude * Self.lengthChangeCost + habit))
+                }
+            }
+            for (w, wc) in vocabulary().own where wc.count >= 3 && wc.count <= m - start && codes[start..<(start + wc.count)].elementsEqual(wc) {
+                options.append((wc.count, w, 0, Self.personalWordLogProb(count: personalDict[w] ?? 3)))
+            }
+            for o in options {
+                for src in sources {
+                    var s = src.score + o.score
+                    if src.step >= 0 { s += pairFit(steps[src.step].word, o.word) }
+                    else if let p = scoringPrev { s += pairFit(p, o.word) }
+                    let end = start + o.len
+                    if end == m, let n = scoringNext { s += pairFit(o.word, n) }
+                    guard s + 5 >= floor else { continue }
+                    let cost = (src.step >= 0 ? steps[src.step].cost : 0) + o.cost
+                    add(SplitStep(score: s, cost: cost, word: o.word, end: end,
+                                  words: (src.step >= 0 ? steps[src.step].words : 0) + 1, previous: src.step))
+                }
+            }
         }
-        return best
+        for i in at[m] where steps[i].words >= 2 {
+            // Missing a space and mistyping letters too takes more to believe than just missing the space.
+            let doubt = steps[i].cost == 0 ? 0 : 0.8 + 0.4 * steps[i].cost
+            guard steps[i].score - doubt >= floor else { continue }
+            var parts: [String] = []
+            var k = i
+            while k >= 0 { parts.append(displayForm(steps[k].word)); k = steps[k].previous }
+            // How far from the letters typed, per word, on the same scale as a single word's fix.
+            return (parts.reversed().joined(separator: " "), steps[i].score, min(2.0, steps[i].cost / Double(steps[i].words)))
+        }
+        return nil
+    }
+
+    /// Two halves of one word with a stray space between them ("th ey", "tomor row"), when neither the
+    /// halves nor the pair make sense and the joined letters are a common word.
+    public func joinedWord(_ first: String, _ second: String, settings: KeyFlowSettings) -> String? {
+        guard settings.autocorrectEnabled, settings.autoSplitMissedSpacesEnabled else { return nil }
+        let a = first.lowercased(), b = second.lowercased(), joined = a + b
+        guard joined.count >= 3, joined.allSatisfy({ $0.isLetter || $0 == "'" }), second == b,
+              let lp = lexicon.logProb(joined), lp > (joined.count >= 6 ? -13 : -10.5),
+              !protectedWords.contains(a), !protectedWords.contains(b), !documentWords.contains(a), !documentWords.contains(b),
+              !isRejected(typed: "\(a) \(b)", correction: joined) else { return nil }
+        func stands(_ w: String) -> Bool { w.count == 1 ? w == "a" || w == "i" : isStrongWord(w) }
+        // At least one half isn't a word, and the two never follow each other.
+        guard !stands(a) || !stands(b), bigrams.lift(a, b) == nil else { return nil }
+        return first.first?.isUppercase == true ? joined.prefix(1).uppercased() + joined.dropFirst() : displayForm(joined)
+    }
+
+    /// Two pieces of typing whose space landed in the wrong place, put right.
+    public struct PairRepair: Equatable {
+        /// The first word, or nil when the pieces are one word.
+        public let first: String?
+        public let second: String
+    }
+
+    /// Reads two pieces typed one after the other as if the space bar had been hit a letter early
+    /// ("th ebest" -> "the best"), a letter late ("ont he" -> "on the"), in the middle of a word
+    /// ("tomor row") or instead of a letter above it ("goi g" -> "going"). `shown` and `corrected` are
+    /// what the pieces were turned into on their own; the space only moves when that reads clearly better.
+    public func repairedPair(_ first: String, _ second: String, shown: String, corrected: String, previous: String? = nil,
+                             settings: KeyFlowSettings) -> PairRepair? {
+        let whole = isRejected(typed: "\(shown.lowercased()) \(second)", correction: first.lowercased() + second)
+            ? nil : joinedWord(first, second, settings: settings)
+        let asOne = whole.map { PairRepair(first: nil, second: $0) }
+        guard settings.autocorrectEnabled, settings.autoSplitMissedSpacesEnabled, bigrams.isLoaded, lexicon.isLoaded else { return asOne }
+        let a = first.lowercased(), b = second
+        guard b == b.lowercased(), a.count + b.count >= 3, a.count + b.count <= 24, (a + b).allSatisfy({ $0.isASCII && $0.isLetter }),
+              first.dropFirst().allSatisfy(\.isLowercase), !isOwnWord(a), !isOwnWord(b) else { return asOne }
+
+        let before = settings.contextSentenceAutocorrectEnabled
+            ? previous.flatMap { p in p.last.map { ".!?".contains($0) } == true ? nil : p.lowercased().trimmingCharacters(in: .punctuationCharacters) } : nil
+        func fit(_ x: String, _ y: String) -> Double { bigrams.lift(x, y).map { max(-1.5, min(5, $0)) * 0.9 } ?? -Self.unknownPairCost }
+        func reading(_ words: [String]) -> Double {
+            var s = before.map { fit($0, words[0]) } ?? 0
+            for (i, w) in words.enumerated() {
+                s += lexicon.logProb(w) ?? -16
+                if i > 0 { s += fit(words[i - 1], w) }
+            }
+            return s
+        }
+        func change(_ typed: String, _ to: String) -> Double {
+            typed == to ? 0 : max(1.8, spatialDamerauLevenshtein(typed: Array(typed), touchSamples: [], candidate: Array(to))) * Self.channelWeight
+        }
+        // How much of a word each piece is: a real one, a rare list entry (half of them scraps like "goi"
+        // and "oft"), or no word at all. "hes" and "lets" are words that only lack their apostrophe.
+        enum Standing: Int { case scrap, rare, real }
+        func standing(_ w: String) -> Standing {
+            if w.count == 1 { return w == "a" || w == "i" ? .real : .scrap }
+            if Self.shortNames.contains(w) || LexiconData.contractions[w] != nil || !LexiconData.contractionAlternatives(for: w).isEmpty { return .real }
+            guard isStrongWord(w) else { return .scrap }
+            return w.count == 2 || lexicon.logProb(w) ?? 0 > -12.5 ? .real : .rare
+        }
+        let sa = standing(a), sb = standing(b)
+        let weakest = min(sa.rawValue, sb.rawValue)
+        // Words known to follow each other were meant. "a swell day", "i many": nothing moves into "a" or "i".
+        if weakest > 0, bigrams.lift(a, b) != nil || a.count == 1 || b.count == 1 { return asOne }
+        // A letter on its own beside a real word is meant ("the word for e", "love you g"), unless the two
+        // are one of the most common words with a letter missed ("so e" -> "some", "a d" -> "and").
+        let loneLetter = a.count == 1 && sa == .scrap && sb == .real || b.count == 1 && sb == .scrap && sa == .real
+        let asShown = (shown.lowercased() + " " + corrected.lowercased()).split(separator: " ").map(String.init)
+        var bar = reading(asShown) - change(a, shown.lowercased()) - change(b, corrected.lowercased()) + 1.0
+        // The better both pieces stand on their own, the more it takes: "oft he" -> "of the", but "wet his",
+        // "hes hot" and "butt here" stay.
+        if weakest > 0 { bar = max(bar, reading([a, b])) + (weakest == 1 ? 2.0 : 5.0) }
+
+        var best: (words: [String], score: Double)?
+        func consider(_ words: [String], cost: Double, floor: Double) {
+            guard words.allSatisfy({ w in w.count == 1 ? w == "a" || w == "i" : isStrongWord(w) && (lexicon.logProb(w) ?? -20) > floor }),
+                  !isRejected(typed: "\(a) \(b)", correction: words.joined(separator: " ")),
+                  !isRejected(typed: "\(shown.lowercased()) \(b)", correction: words.joined(separator: " ")) else { return }
+            if weakest > 0 || loneLetter, words.count == 2 {
+                // Only a pair people really write, and next to a lone letter only the most common ("got o" -> "go to").
+                guard !loneLetter || words[0].count > 1 && words[1].count > 1, bigrams.lift(words[0], words[1]) != nil,
+                      (lexicon.logProb(words[0]) ?? -16) + (lexicon.logProb(words[1]) ?? -16) + fit(words[0], words[1]) > (loneLetter ? -8.5 : weakest == 1 ? -11.5 : -10) else { return }
+            }
+            let s = reading(words) - cost
+            if s > bar, s > best?.score ?? -.infinity { best = (words, s) }
+        }
+        if a.count >= 2 { consider([String(a.dropLast()), String(a.last!) + b], cost: Self.movedSpaceCost, floor: -13) }
+        if b.count >= 2 { consider([a + String(b.first!), String(b.dropFirst())], cost: Self.movedSpaceCost, floor: -13) }
+        if weakest < 2, bigrams.lift(a, b) == nil {
+            let floor = loneLetter ? -7.5 : a.count + b.count >= 5 ? -13.0 : (a.count + b.count == 2 ? -8 : -10.5)
+            for c in Self.keysAboveSpaceBar { consider([a + String(c) + b], cost: Self.spaceForLetterCost, floor: weakest == 1 ? max(floor, -10.5) : floor) }
+        }
+        // The two pieces simply put together, unless another reading fits better.
+        if let asOne, reading([a + b]) - Self.movedSpaceCost >= best?.score ?? -.infinity { return asOne }
+        guard let words = best?.words else { return nil }
+        var out = words.map(displayForm)
+        if first.first?.isUppercase == true { out[0] = out[0].prefix(1).uppercased() + out[0].dropFirst() }
+        return PairRepair(first: out.count == 2 ? out[0] : nil, second: out[out.count - 1])
+    }
+
+    /// Short names and abbreviations that are complete on their own ("la was fun").
+    private static let shortNames: Set<String> = ["la", "el", "al", "ed", "jo", "bo", "mo", "ai", "pi", "ox", "uk", "eu", "ny", "nj", "dc", "sf", "dj", "cd",
+        "mr", "ms", "dr", "st", "jr", "sr", "vs", "ft", "lb", "kg", "km", "cm", "mm", "hr", "pt", "tx", "fl", "bf", "gf", "de", "un", "pc", "ps", "pe", "er", "hq", "hp"]
+
+    /// Score cost of a space bar pressed one letter early or late, and of one hit instead of the letter above it.
+    private static let movedSpaceCost = 2.4
+    private static let spaceForLetterCost = 3.2
+
+    /// A word you taught KeyFlow, use often, have as a contact, or that is part of text already in the field.
+    private func isOwnWord(_ w: String) -> Bool {
+        if protectedWords.contains(w) || documentWords.contains(w) || trustedWords.contains(w) || Self.chatWords.contains(w) { return true }
+        return (personalDict[w] ?? 0) >= Self.personalWordThreshold && lexicon.logProb(w) == nil
+    }
+
+    /// `word` stops short of a word that very likely goes on with `next`: "goi" before N, "hav" before E.
+    /// Real words never count, but a rare word-list entry that is mostly the start of a common word does ("goi", "alo").
+    public func isUnfinished(_ word: String, before next: Character) -> Bool {
+        let w = word.lowercased()
+        guard w.count >= 2, w.allSatisfy(\.isLetter), !isOwnWord(w),
+              let share = lexicon.nextLetterDistribution(prefix: w)[next] else { return false }
+        guard isValidWord(w) else { return share >= 0.2 }
+        guard w.count >= 3, share >= 0.5, let own = lexicon.logProb(w), own < -13.8,
+              let longer = lexicon.completions(prefix: w + String(next), limit: 1).first else { return false }
+        return longer.logProb > own + 3.4
+    }
+
+    /// Half a word that was finished by a stray space and put right a moment later isn't a word you use.
+    public func forgetPiece(_ piece: String) {
+        for w in piece.lowercased().split(separator: " ").map(String.init) where lexicon.logProb(w) == nil {
+            guard let n = personalDict[w], n < Self.personalWordThreshold else { continue }
+            personalDict[w] = n > 1 ? n - 1 : nil
+            vocabularyIndex = nil
+        }
+    }
+
+    /// You put a moved space back: that pair is left alone from now on.
+    public func recordRejectedPair(typed: String, repaired: String) {
+        guard typed.split(separator: " ").count == 2, typed.count <= 40 else { return }
+        rejectedCorrections[typed.lowercased(), default: []].insert(repaired.lowercased())
+        scheduleSave()
     }
 
     private func displayForm(_ word: String) -> String {
@@ -1671,13 +1884,19 @@ public final class SpatialAutocorrectEngine {
 
     private func scheduleSave() {
         pendingSaves += 1
-        if pendingSaves >= 8 { saveUserData() }
+        if pendingSaves >= 20 { saveUserData() }
     }
+
+    /// Writing everything learned takes long enough to make a key late, so it happens off the main thread.
+    /// One queue for all engines: a keyboard that opens right after another closes reads what that one wrote.
+    private static let saveQueue = DispatchQueue(label: "keyflow.learned.save", qos: .utility)
 
     private func loadUserData() {
         func decode<T: Decodable>(_ key: String, _ type: T.Type) -> T? {
             defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
         }
+        Self.saveQueue.sync {}
+        vocabularyIndex = nil
         personalDict = decode(KeyFlowConstants.personalDictStorageKey, [String: Int].self) ?? [:]
         protectedWords = decode(KeyFlowConstants.protectedWordsKey, Set<String>.self) ?? []
         personalBigrams = decode(KeyFlowConstants.personalBigramsStorageKey, [String: [String: Int]].self) ?? [:]
@@ -1691,17 +1910,24 @@ public final class SpatialAutocorrectEngine {
         if learnedCorrections.count != before { saveUserData() }
     }
 
-    private func saveUserData() {
+    private func saveUserData(wait: Bool = false) {
         pendingSaves = 0
-        func encode<T: Encodable>(_ value: T, _ key: String) {
-            if let data = try? JSONEncoder().encode(value) { defaults.set(data, forKey: key) }
+        vocabularyIndex = nil
+        let defaults = self.defaults
+        let (dict, protected, pairs, fixes, habits, rejected) =
+            (personalDict, protectedWords, personalBigrams, learnedCorrections, charConfusionCounts, rejectedCorrections)
+        let write = {
+            func encode<T: Encodable>(_ value: T, _ key: String) {
+                if let data = try? JSONEncoder().encode(value) { defaults.set(data, forKey: key) }
+            }
+            encode(dict, KeyFlowConstants.personalDictStorageKey)
+            encode(protected, KeyFlowConstants.protectedWordsKey)
+            encode(pairs, KeyFlowConstants.personalBigramsStorageKey)
+            encode(fixes, KeyFlowConstants.learnedCorrectionsStorageKey)
+            encode(habits, KeyFlowConstants.charConfusionStorageKey)
+            encode(rejected.mapValues { Array($0) }, KeyFlowConstants.rejectedCorrectionsKey)
         }
-        encode(personalDict, KeyFlowConstants.personalDictStorageKey)
-        encode(protectedWords, KeyFlowConstants.protectedWordsKey)
-        encode(personalBigrams, KeyFlowConstants.personalBigramsStorageKey)
-        encode(learnedCorrections, KeyFlowConstants.learnedCorrectionsStorageKey)
-        encode(charConfusionCounts, KeyFlowConstants.charConfusionStorageKey)
-        encode(rejectedCorrections.mapValues { Array($0) }, KeyFlowConstants.rejectedCorrectionsKey)
+        if wait { Self.saveQueue.sync(execute: write) } else { Self.saveQueue.async(execute: write) }
     }
 }
 

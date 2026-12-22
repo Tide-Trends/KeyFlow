@@ -602,7 +602,8 @@ final class KeyFlowEngineTests: XCTestCase {
     }
 
     func testSentenceContextAndFuzzyMissedSpace() {
-        XCTAssertEqual(autocorrect.bestAutocorrection(for: "shoikdbe", settings: settings), "should've")
+        // Two near-miss letters and no space. "should've" would also need b to be v.
+        XCTAssertEqual(autocorrect.bestAutocorrection(for: "shoikdbe", settings: settings), "should be")
         XCTAssertEqual(autocorrect.bestAutocorrection(for: "goimgto", settings: settings), "going to")
         XCTAssertEqual(autocorrect.bestAutocorrection(for: "shouldve", settings: settings), "should've")
         // "form" alone is a real word; with the next word known it is re-read as "from".

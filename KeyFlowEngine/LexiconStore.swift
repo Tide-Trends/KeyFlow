@@ -74,7 +74,7 @@ public final class LexiconStore {
         lock.lock()
         defer { lock.unlock() }
         guard !loaded else { return }
-        build(from: Self.loadEntries())
+        build(from: ModernWords.added(to: Self.loadEntries()))
         markLoaded()
     }
 
@@ -253,6 +253,112 @@ public final class LexiconStore {
             results = Array(results.prefix(maxResults))
         }
         return results
+    }
+
+    /// Costs for a table-driven search: everything that depends on what was typed, worked out beforehand.
+    struct EditTable {
+        /// typed.count × 27: reading typed letter i as each letter.
+        var sub: [Double]
+        /// Typed letter i being extra.
+        var extra: [Double]
+        var apostrophe = 0.12
+        var doubled = 0.9
+        var omitted: Double
+        var swapped = 1.0
+        /// Score lost per unit of edit cost (so weak branches can be dropped early).
+        var weight: Double
+    }
+
+    /// Same results as `search` for every word that could still win: branches whose best possible score is
+    /// more than `slack` below the best word found so far are skipped, which is most of the dictionary.
+    func search(typed: [UInt8], table: EditTable, budget: Double, slack: Double, maxResults: Int = 60) -> [Match] {
+        let m = typed.count
+        guard m > 0, m <= Self.maxSearchLength, ready() else { return [] }
+        var found: [(word: Int, cost: Double, score: Double)] = []
+        var best = -Double.infinity
+        scan(typed: typed, from: 0, length: m, table: table, budget: budget, band: 5, minLogProb: -.infinity,
+             bound: { best - slack }) { end, word, cost, lp in
+            guard end == m else { return }
+            let score = lp - cost * table.weight
+            found.append((word, cost, score))
+            if score > best { best = score }
+        }
+        found.sort { $0.score > $1.score }
+        return found.prefix(maxResults).map { Match(word: words[$0.word], cost: $0.cost, logProb: Double(wordLogProb[$0.word])) }
+    }
+
+    /// Every word that can be read at `from`, however far it reaches, in one pass over the dictionary:
+    /// `emit` gets how many letters it covers, its index, its edit cost and its log probability.
+    func segments(typed: [UInt8], from: Int, table: EditTable, budget: Double, minLogProb: Double, bound: Double,
+                  emit: (Int, Int, Double, Double) -> Void) {
+        guard from < typed.count, typed.count <= Self.maxSearchLength, ready() else { return }
+        scan(typed: typed, from: from, length: min(16, typed.count - from), table: table, budget: budget, band: 3,
+             minLogProb: minLogProb, bound: { bound }, emit: emit)
+    }
+
+    func word(at index: Int) -> String { words[index] }
+
+    private func scan(typed: [UInt8], from: Int, length m: Int, table: EditTable, budget: Double, band: Int, minLogProb: Double,
+                      bound: () -> Double, emit: (Int, Int, Double, Double) -> Void) {
+        let maxDepth = m + 3, width = m + 1
+        var rows = [Double](repeating: .infinity, count: (maxDepth + 1) * width)
+        rows[0] = 0
+        for i in 1...m { rows[i] = rows[i - 1] + table.extra[from + i - 1] }
+        var path = [UInt8](repeating: 0, count: maxDepth + 1)
+        var stack: [(node: Int32, depth: Int32)] = []
+        stack.reserveCapacity(256)
+        let minLP = Float(max(minLogProb, -1e30))
+        rows.withUnsafeMutableBufferPointer { rows in
+        path.withUnsafeMutableBufferPointer { path in
+        typed.withUnsafeBufferPointer { typed in
+        table.sub.withUnsafeBufferPointer { sub in
+        table.extra.withUnsafeBufferPointer { extra in
+        nodeChar.withUnsafeBufferPointer { nodeChar in
+        nodeFirstChild.withUnsafeBufferPointer { nodeFirstChild in
+        nodeChildCount.withUnsafeBufferPointer { nodeChildCount in
+        nodeWord.withUnsafeBufferPointer { nodeWord in
+        nodeBestLogProb.withUnsafeBufferPointer { nodeBest in
+            func pushChildren(of node: Int, depth: Int) {
+                let first = Int(nodeFirstChild[node])
+                for c in first..<(first + Int(nodeChildCount[node])) where nodeBest[c] >= minLP { stack.append((Int32(c), Int32(depth))) }
+            }
+            pushChildren(of: 0, depth: 1)
+            while let (n, d) = stack.popLast() {
+                let node = Int(n), depth = Int(d)
+                let ch = nodeChar[node]
+                path[depth] = ch
+                let base = depth * width, up = base - width
+                let insert = ch == Self.apostropheCode ? table.apostrophe
+                    : depth >= 2 && path[depth - 1] == ch ? table.doubled : table.omitted
+                let lo = max(0, depth - band), hi = min(m, depth + band)
+                if lo > 0 { rows[base + lo - 1] = .infinity }
+                if hi < m { rows[base + hi + 1] = .infinity }
+                var rowMin = Double.infinity
+                if lo <= hi {
+                    for i in lo...hi {
+                        var v = rows[up + i] + insert
+                        if i > 0 {
+                            let t = typed[from + i - 1]
+                            v = min(v, rows[base + i - 1] + extra[from + i - 1])
+                            v = min(v, rows[up + i - 1] + (t == ch ? 0 : sub[(from + i - 1) * 27 + Int(ch)]))
+                            if depth >= 2, i >= 2, t == path[depth - 1], typed[from + i - 2] == ch, t != ch {
+                                v = min(v, rows[up - width + i - 2] + table.swapped)
+                            }
+                        }
+                        rows[base + i] = v
+                        if v < rowMin { rowMin = v }
+                    }
+                }
+                let w = Int(nodeWord[node])
+                if w >= 0, lo <= hi {
+                    let lp = wordLogProb[w]
+                    if lp >= minLP { for i in max(1, lo)...max(1, hi) where i <= hi && rows[base + i] <= budget { emit(i, w, rows[base + i], Double(lp)) } }
+                }
+                if rowMin <= budget, depth < maxDepth, Double(nodeBest[node]) - rowMin * table.weight >= bound() {
+                    pushChildren(of: node, depth: depth + 1)
+                }
+            }
+        }}}}}}}}}}
     }
 
     public static func encode(_ word: String) -> [UInt8]? {

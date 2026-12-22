@@ -64,6 +64,8 @@ public class KeyboardViewController: UIInputViewController,
     private var emojiSearchQuery: String?
     /// A Now Playing query the user dismissed by press-and-hold (stays hidden until the track changes).
     private var dismissedNowPlayingText: String?
+    /// The song was pressed and held: its choices show until something is typed.
+    private var songMenu: (track: NowPlayingTrack, text: String, generation: Int, doc: UUID?)?
 
     private var emojiPicker: EmojiPickerView {
         if let existing = _emojiPicker { return existing }
@@ -185,7 +187,12 @@ public class KeyboardViewController: UIInputViewController,
     /// Set after a triple-space question mark: the next letter gets a space in front of it.
     private var autoSpaceNext = false
     /// The last word committed with space, kept so it can be re-read once the next word is known.
-    private var lastCommit: (typed: String, samples: [TouchSample], final: String, previous: [String])?
+    private var lastCommit: (typed: String, samples: [TouchSample], final: String, previous: [String])? {
+        didSet { if lastCommit == nil { lastPiece = nil } }
+    }
+    /// The last thing finished with a space, even when it was split into several words: what was typed,
+    /// what it was turned into and the word before it.
+    private var lastPiece: (typed: String, shown: String, previous: String?)?
     /// The end of text the keyboard put in whole (a pasted song, the clipboard, a code): it is never
     /// autocorrected, re-read or proofread, since nobody typed it.
     private var insertedTail: String?
@@ -522,6 +529,7 @@ public class KeyboardViewController: UIInputViewController,
         // Keys typed while the word lists are still loading go in plain instead of waiting for them.
         LexiconStore.shared.waitsForLoad = false
         LexiconStore.shared.preloadAsync()
+        SpatialAutocorrectEngine.warmUpSpellChecker()
         BigramStore.shared.preloadAsync()
         emojiEngine.preloadAsync()
         // Contact names and your iOS text replacements are never "corrected".
@@ -801,6 +809,7 @@ public class KeyboardViewController: UIInputViewController,
             let (word, previous) = self.typingContext()
             return self.autocorrect.resolveAdaptiveKey(at: point, currentPrefix: word, previousWords: previous, settings: self.settings, tappedKey: tapped)
         }
+        canvas.spaceBarLetterResolver = { [weak self] point in self?.letterMeantBySpaceBar(at: point) }
         show(.keys)
     }
 
@@ -1633,6 +1642,23 @@ public class KeyboardViewController: UIInputViewController,
         return (next[c] ?? 0) < 0.001
     }
 
+    /// The other way around: a tap on the top rim of the space bar, in a word that can't end there
+    /// but very likely goes on with the letter right above ("goi" + rim tap below "n").
+    private func letterMeantBySpaceBar(at point: CGPoint) -> Character? {
+        guard settings.autocorrectEnabled, settings.adaptiveInvisibleHitboxesEnabled, canvas.layerMode == .letters,
+              emojiSearchQuery == nil, !hasPendingSpace, !replacingSelection, pendingFix == nil, lastSwipedInsertion.isEmpty,
+              LexiconStore.shared.isLoaded else { return nil }
+        let word = typingContext().word
+        guard word.count >= 2, snippetStore.expansion(for: word, settings: settings) == nil,
+              textReplacement(for: word) == nil, LexiconData.contractions[word.lowercased()] == nil else { return nil }
+        let above = "zxcvbnm".min { a, b in
+            func off(_ c: Character) -> CGFloat { abs((AppleKeyboardLayout.normalizedQWERTYCenters[c]?.x ?? 9) - point.x) }
+            return off(a) < off(b)
+        }
+        guard let c = above, let x = AppleKeyboardLayout.normalizedQWERTYCenters[c]?.x, abs(x - point.x) < 0.055 else { return nil }
+        return autocorrect.isUnfinished(word, before: c) ? c : nil
+    }
+
     private func tapCharacter(_ char: String, normalizedPoint: CGPoint?) {
         lastKeyTime = KeyboardClock.now()
         // A held-back space: punctuation attaches to the corrected word, anything else starts a new word.
@@ -2344,10 +2370,13 @@ public class KeyboardViewController: UIInputViewController,
     @discardableResult
     private func commitCurrentWord(trailing: String) -> Bool {
         let (word, previous) = typingContext()
-        // Typing on after a correction means it was right.
-        if let o = pendingOutcome, lastAutoCorrection?.corrected == o.corrected || lastAutoCorrection == nil {
-            autocorrect.recordCorrectionOutcome(typed: o.typed, correction: o.corrected, kept: true, settings: settings)
-            fieldMemory.noteAcceptance(fieldKey)
+        // Typing on after a correction means it was right, unless this word shows its space was misplaced.
+        var kept = lastAutoCorrection == nil || lastAutoCorrection?.corrected == pendingOutcome?.corrected ? pendingOutcome : nil
+        defer {
+            if let o = kept {
+                autocorrect.recordCorrectionOutcome(typed: o.typed, correction: o.corrected, kept: true, settings: settings)
+                fieldMemory.noteAcceptance(fieldKey)
+            }
         }
         pendingOutcome = nil
         guard !word.isEmpty else {
@@ -2424,10 +2453,25 @@ public class KeyboardViewController: UIInputViewController,
         var fixedPrevious: String?
         var prevWord = previous.last
 
+        // The space bar was hit a letter early or late, inside a word or instead of a letter
+        // ("th ebest", "ont he", "tomor row", "goi g"): read the last two pieces again as one.
+        var rejoined = false
+        if !afterInserted, !handFixed, let lp = lastPiece, beforeText.hasSuffix("\(lp.shown) \(word)"),
+           let repair = autocorrect.repairedPair(lp.typed, word, shown: lp.shown, corrected: final, previous: lp.previous, settings: settings) {
+            rejoined = true
+            kept = nil
+            replacedPrevious = lp.shown + " "
+            fixedPrevious = repair.first
+            final = repair.second
+            prevWord = repair.first ?? lp.previous
+            pendingOutcome = nil
+            autocorrect.forgetPiece(lp.shown)
+            lastAutoCorrection = ("\(lp.shown) \(word)", (repair.first.map { $0 + " " } ?? "") + repair.second)
+        }
         // Re-read the previous word now that the word after it is known ("sentence context").
         // A word changed only because of the words before it goes back to what you typed when the
         // word after it doesn't agree ("I no" -> "I know", then "longer" -> "I no longer").
-        if !afterInserted, !handFixed, settings.retroactiveWordFixEnabled, settings.contextSentenceAutocorrectEnabled, let lc = lastCommit,
+        if !rejoined, !afterInserted, !handFixed, settings.retroactiveWordFixEnabled, settings.contextSentenceAutocorrectEnabled, let lc = lastCommit,
            beforeText.hasSuffix("\(lc.final) \(word)"),
            let better = autocorrect.bestAutocorrection(for: lc.typed, touchSamples: lc.samples, previousWords: lc.previous, nextWord: final, settings: settings)
                ?? (autocorrect.isContextFix(typed: lc.typed, fixed: lc.final) ? lc.typed : nil),
@@ -2438,7 +2482,9 @@ public class KeyboardViewController: UIInputViewController,
             lastAutoCorrection = ("\(lc.final) \(word)", "\(better) \(final)")
         }
 
-        if !handFixed, !afterInserted || fixedPrevious != nil, let prev = prevWord,
+        lastPiece = nil
+
+        if !rejoined, !handFixed, !afterInserted || fixedPrevious != nil, let prev = prevWord,
            let repair = autocorrect.checkRetroactiveRepair(previousWord: prev, currentWord: final, settings: settings),
            fixedPrevious != nil || beforeText.hasSuffix("\(prev) \(word)") {
             if fixedPrevious == nil { replacedPrevious = prev + " " }
@@ -2464,14 +2510,15 @@ public class KeyboardViewController: UIInputViewController,
             if trailing == " " { pendingSpaceAfter = (final, !holdSpace) }
             lastCorrectionDelimiter = holdSpace ? "" : trailing
         }
-        autocorrect.recordAcceptedWord(final, touchSamples: learningPaused ? [] : currentWordTouches, previousWord: prevWord, settings: settings)
+        autocorrect.recordAcceptedWord(final, touchSamples: learningPaused || rejoined ? [] : currentWordTouches, previousWord: prevWord, settings: settings)
         cautionWords = max(0, cautionWords - 1)
         wordWasEdited = false
         stats.record(.word)
         if final != word || fixedPrevious != nil { stats.record(.corrected) }
-        lastCommit = trailing == " " && !final.contains(" ") && !handFixed
+        lastCommit = trailing == " " && !final.contains(" ") && !handFixed && !rejoined
             ? (word, currentWordTouches, final, Array((previous.dropLast() + [prevWord].compactMap { $0 }).suffix(4)))
             : nil
+        if trailing == " ", !handFixed, !rejoined { lastPiece = (word, final, prevWord) }
         finalizeManualEdit(finalWord: final)
         return true
     }
@@ -2575,6 +2622,23 @@ public class KeyboardViewController: UIInputViewController,
                 return state
             }
             replyOffer = nil
+        }
+
+        // Holding the song: just its title, just the artist, or not now.
+        if let menu = songMenu {
+            if menu.generation == editGeneration, menu.doc == documentID {
+                var only = settings
+                only.nowPlayingIncludeArtist = false
+                only.nowPlayingStripByWord = false
+                let title = NowPlayingCleaner.format(title: menu.track.title, settings: only)
+                let artist = NowPlayingCleaner.format(title: menu.track.artist, settings: only)
+                if !title.isEmpty { state.items.append(.action(title: "Title", systemImage: "music.note", action: .insertText(title), accent: false)) }
+                if !artist.isEmpty { state.items.append(.action(title: "Artist", systemImage: "music.mic", action: .insertText(artist), accent: false)) }
+                state.items += [.action(title: "Hide", systemImage: "eye.slash", action: .hideSong(menu.text), accent: false),
+                                .action(title: "", systemImage: "xmark", action: .dismissSongMenu, accent: false)]
+                return state
+            }
+            songMenu = nil
         }
 
         if rewriteOpen {
@@ -2727,7 +2791,8 @@ public class KeyboardViewController: UIInputViewController,
                 if text != dismissedNowPlayingText {
                     // Mid-sentence the song must not push out the next-word predictions: it shrinks to a note.
                     if beforeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        contextual.append(.action(title: text, systemImage: "music.note", action: .nowPlaying(text), accent: false))
+                        let shown = NowPlayingCleaner.display(title: track.title, artist: track.artist, settings: settings)
+                        contextual.append(.song(title: shown.title, artist: shown.artist, text: text))
                     } else {
                         trailingSong = .action(title: "", systemImage: "music.note", action: .nowPlaying(text), accent: false)
                     }
@@ -2738,7 +2803,8 @@ public class KeyboardViewController: UIInputViewController,
             // The clipboard stays in the bar whenever the field is empty; scroll sideways to read long text.
             if settings.persistentClipboardPastePillEnabled, let clip = clipboardStore.activeBannerText,
                beforeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                contextual.append(.clipboard(preview: ClipboardItem(text: clip).compactPreview, full: clip))
+                let chip = ClipboardItem(text: clip).chip
+                contextual.append(.clipboard(title: chip.title, detail: chip.detail, full: clip))
                 // A copied message, in a field that sends or takes text (not a search): offer to answer it.
                 let returnKey = textDocumentProxy.returnKeyType ?? .default
                 if returnKey == .default || returnKey == .send, !isEmailField, let message = messageToAnswer,
@@ -3083,8 +3149,9 @@ public class KeyboardViewController: UIInputViewController,
             lastScrubDeletion = nil
             flashStatus("Dismissed", symbol: "xmark")
         case .nowPlaying(let text):
-            dismissedNowPlayingText = text
-            flashStatus("Hidden", symbol: "music.note")
+            guard let track = nowPlaying.currentTrack() else { return }
+            songMenu = (track, text, editGeneration, documentID)
+            refreshTopBarNow()
         case .openClipboard:
             toolsOpen = false
             clipboardHoldAction()
@@ -3210,6 +3277,13 @@ public class KeyboardViewController: UIInputViewController,
         case .pasteOTP(let code):
             insert(code, undoLabel: "Code", verbatim: true)
             if settings.autoClearOTPAfterPaste { clipboardStore.clearActiveOTP() }
+        case .hideSong(let text):
+            songMenu = nil
+            dismissedNowPlayingText = text
+            flashStatus("Hidden", symbol: "music.note")
+        case .dismissSongMenu:
+            songMenu = nil
+            refreshTopBarNow()
         case .nowPlaying(let text), .insertText(let text):
             insert(text, undoLabel: "Insert", verbatim: true)
         case .openEmails:
@@ -3340,6 +3414,7 @@ public class KeyboardViewController: UIInputViewController,
     public func topBarDidToggleTools() {
         formatTarget = nil
         flash = nil
+        songMenu = nil
         toolsOpen.toggle()
         rewriteOpen = false
         refreshTopBarNow()
@@ -3348,6 +3423,7 @@ public class KeyboardViewController: UIInputViewController,
     public func topBarDidToggleRewrite() {
         formatTarget = nil
         flash = nil
+        songMenu = nil
         rewriteOpen.toggle()
         toolsOpen = false
         refreshTopBarNow()
@@ -3456,7 +3532,9 @@ public class KeyboardViewController: UIInputViewController,
         }
         stats.record(.undone)
         cautionWords = 3
-        if !undo.original.contains(" ") && !softRevert {
+        if undo.original.contains(" ") {
+            if !softRevert, !learningPaused { autocorrect.recordRejectedPair(typed: undo.original, repaired: undo.corrected) }
+        } else if !softRevert {
             autocorrect.recordRejectedCorrection(typed: undo.original, rejectedCorrection: undo.corrected)
             noteFieldRejection()
         }

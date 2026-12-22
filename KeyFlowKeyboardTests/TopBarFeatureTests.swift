@@ -66,4 +66,47 @@ final class TopBarFeatureTests: XCTestCase {
         session.driver.pause(0.3)
         XCTAssertEqual(session.proxy.document.trimmingCharacters(in: .whitespaces), "Ran 10 miles (16.1 km)")
     }
+
+    /// Holding the song offers its parts; typing puts the bar back to normal.
+    func testHoldingTheSong() throws {
+        NowPlayingCleaner.shared.saveExternalTrack(title: "Total Eclipse of the Heart (2009 Remaster)", artist: "Bonnie Tyler")
+        defer { NowPlayingCleaner.shared.clearExternalTrack() }
+        let session = TypingSession(lag: .none, configure: { _ in KeyFlowSettingsStore.shared.settings.nowPlayingPasteEnabled = true })
+        func song() -> (title: String, artist: String?, text: String)? {
+            session.vc.buildTopBarState().items.compactMap { if case .song(let t, let a, let x) = $0 { return (t, a, x) }; return nil }.first
+        }
+        session.vc.textDidChange(nil)
+        session.driver.pause(0.5)
+        let chip = try XCTUnwrap(song())
+        XCTAssertEqual(chip.title, "Total Eclipse of the Heart")
+        XCTAssertEqual(chip.artist, "Bonnie Tyler")
+
+        session.vc.topBarDidLongPressAction(.nowPlaying(chip.text))
+        XCTAssertEqual(actions(session).map(\.title), ["Title", "Artist", "Hide", ""])
+        session.vc.topBarDidTrigger(actions(session)[1].action)
+        session.driver.pause(0.3)
+        XCTAssertEqual(session.proxy.document.trimmingCharacters(in: .whitespaces).lowercased(), "bonnie tyler")
+        XCTAssertFalse(actions(session).contains { $0.title == "Artist" }, "the menu closes once something was inserted")
+
+        session.proxy.reset(to: "")
+        session.vc.textDidChange(nil)
+        session.driver.pause(0.3)
+        session.vc.topBarDidLongPressAction(.nowPlaying(chip.text))
+        session.vc.topBarDidToggleTools()
+        XCTAssertFalse(actions(session).contains { $0.title == "Artist" }, "Tools opens over the song menu")
+        session.vc.topBarDidToggleTools()
+        session.vc.topBarDidLongPressAction(.nowPlaying(chip.text))
+        session.vc.topBarDidTrigger(actions(session)[2].action)
+        session.driver.pause(3)
+        XCTAssertNil(song(), "hidden until the next song")
+
+        // "by" belongs to this title.
+        NowPlayingCleaner.shared.saveExternalTrack(title: "Stand by Me", artist: "Ben E. King")
+        session.vc.textDidChange(nil)
+        session.driver.pause(0.5)
+        session.vc.topBarDidLongPressAction(.nowPlaying(try XCTUnwrap(song()).text))
+        session.vc.topBarDidTrigger(actions(session)[0].action)
+        session.driver.pause(0.3)
+        XCTAssertEqual(session.proxy.document.trimmingCharacters(in: .whitespaces).lowercased(), "stand by me")
+    }
 }

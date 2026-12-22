@@ -29,7 +29,8 @@ public class KeyboardListDrawerView: UIView, UITableViewDataSource, UITableViewD
         tableView.backgroundColor = .clear
         tableView.dataSource = self
         tableView.delegate = self
-        tableView.rowHeight = 44
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 52
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "c")
         tableView.translatesAutoresizingMaskIntoConstraints = false
         emptyLabel.numberOfLines = 0
@@ -72,10 +73,11 @@ public class KeyboardListDrawerView: UIView, UITableViewDataSource, UITableViewD
         tableView.reloadData()
     }
 
-    func configureCell(_ cell: UITableViewCell, text: String, secondary: String?, symbol: String?) {
+    func configureCell(_ cell: UITableViewCell, text: String, secondary: String?, symbol: String?, lines: Int = 1) {
         var c = cell.defaultContentConfiguration()
         c.text = text
-        c.textProperties.numberOfLines = 1
+        c.textProperties.numberOfLines = lines
+        c.textProperties.lineBreakMode = .byTruncatingTail
         c.textProperties.font = .systemFont(ofSize: 15)
         c.textProperties.color = palette.keyText
         c.secondaryText = secondary
@@ -187,15 +189,16 @@ public final class ClipboardHistoryDrawerView: KeyboardListDrawerView {
         if showingSnippets {
             let snip = snippetStore.snippets[indexPath.row]
             let preview = TextSnippetStore.resolve(snip.expansion, clipboard: store.activeBannerText ?? "")
-            configureCell(cell, text: preview.replacingOccurrences(of: "\n", with: " "), secondary: snip.shortcut, symbol: "text.badge.plus")
+            configureCell(cell, text: preview.replacingOccurrences(of: "\n", with: " "), secondary: snip.shortcut, symbol: "text.badge.plus", lines: 2)
             cell.accessoryView = nil
             return cell
         }
         let item = store.items[indexPath.row]
         let age = Self.relativeAge(item.timestamp)
         let meta = item.detectedOTP.map { "Code \($0) · \(age)" } ?? "\(age) · \(item.text.count) chars"
-        configureCell(cell, text: item.text.replacingOccurrences(of: "\n", with: " "),
-                      secondary: meta, symbol: nil)
+        // Links as site and page, long text on two lines.
+        let chip = item.chip
+        configureCell(cell, text: chip.title, secondary: chip.detail.map { "\($0.prefix(60)) · \(age)" } ?? meta, symbol: nil, lines: 2)
         let pin = UIButton(type: .system)
         pin.setImage(UIImage(systemName: item.isPinned ? "pin.fill" : "pin"), for: .normal)
         pin.tintColor = item.isPinned ? palette.accentBlue : palette.keyText.withAlphaComponent(0.4)

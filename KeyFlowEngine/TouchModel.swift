@@ -49,6 +49,11 @@ public final class TouchModel {
     private var stats: [String: KeyTouchStats] = [:]
     private var pendingSaves = 0
     private var regionCache: [Int: (dx: Double, dy: Double)] = [:]
+    /// Everything a likelihood needs for one key, worked out once and reused until something is learned.
+    private struct KeyShape { var cx = 0.0, cy = 0.0, sx = 1.0, sy = 1.0, r = 0.0, logNorm = 0.0 }
+    private var shapes: [KeyShape]?
+    /// Goes up whenever the learned geometry changes.
+    private(set) var version = 0
 
     public init(defaults: UserDefaults = KeyFlowConstants.sharedDefaults) {
         self.defaults = defaults
@@ -131,15 +136,41 @@ public final class TouchModel {
         return (min(0.08, max(0.034, sx)), min(0.22, max(0.10, sy)))
     }
 
+    private func keyShapes() -> [KeyShape] {
+        lock.lock()
+        if let s = shapes { lock.unlock(); return s }
+        let v = version
+        lock.unlock()
+        let out = (0..<26).map { code -> KeyShape in
+            let ch = LexiconStore.character(for: UInt8(code))
+            guard let c = expectedCenter(for: ch) else { return KeyShape() }
+            let s = sigma(for: ch), r = correlation(for: ch)
+            return KeyShape(cx: Double(c.x), cy: Double(c.y), sx: s.x, sy: s.y, r: r,
+                            logNorm: log(s.x * s.y * sqrt(1 - r * r) / (Self.defaultSigmaX * Self.defaultSigmaY)))
+        }
+        lock.lock()
+        if version == v { shapes = out }
+        lock.unlock()
+        return out
+    }
+
+    private static func likelihood(_ p: CGPoint, _ k: KeyShape) -> Double {
+        let dx = (Double(p.x) - k.cx) / k.sx, dy = (Double(p.y) - k.cy) / k.sy
+        return -0.5 * (dx * dx - 2 * k.r * dx * dy + dy * dy) / (1 - k.r * k.r) - k.logNorm
+    }
+
     /// Gaussian log-likelihood (unnormalized) of a touch for an intended key.
     public func logLikelihood(of point: CGPoint, for char: Character) -> Double {
-        guard let c = expectedCenter(for: char) else { return -50 }
-        let s = sigma(for: char)
-        let r = correlation(for: char)
-        let dx = Double(point.x - c.x) / s.x
-        let dy = Double(point.y - c.y) / s.y
-        let q = (dx * dx - 2 * r * dx * dy + dy * dy) / (1 - r * r)
-        return -0.5 * q - log(s.x * s.y * sqrt(1 - r * r) / (Self.defaultSigmaX * Self.defaultSigmaY))
+        guard let code = LexiconStore.encode(String(char))?.first, code < 26 else { return -50 }
+        return Self.likelihood(point, keyShapes()[Int(code)])
+    }
+
+    /// The likelihood of every touch for every letter: 27 values per touch, in letter-code order.
+    func logLikelihoods(of points: [CGPoint]) -> [Double] {
+        let keys = keyShapes()
+        var out = [Double](repeating: -50, count: points.count * 27)
+        for (i, p) in points.enumerated() { for c in 0..<26 { out[i * 27 + c] = Self.likelihood(p, keys[c]) } }
+        return out
     }
 
     /// Resolves a raw tap to the most probable key using learned geometry and next-letter probabilities.
@@ -216,7 +247,7 @@ public final class TouchModel {
         s.sumSqDX += dx * dx
         s.sumSqDY += dy * dy
         s.sumDXDY = (s.sumDXDY ?? 0) + dx * dy
-        regionCache.removeAll()
+        regionCache.removeAll(); shapes = nil; version += 1
         s.recentX.append(Float(point.x))
         s.recentY.append(Float(point.y))
         if s.recentX.count > Self.maxRecent {
@@ -233,7 +264,7 @@ public final class TouchModel {
     public func reset() {
         lock.lock()
         stats.removeAll()
-        regionCache.removeAll()
+        regionCache.removeAll(); shapes = nil; version += 1
         lock.unlock()
         defaults.removeObject(forKey: KeyFlowConstants.touchBiasStorageKey)
     }
@@ -273,7 +304,7 @@ public final class TouchModel {
             }
             repaired = true
         }
-        regionCache.removeAll()
+        regionCache.removeAll(); shapes = nil; version += 1
         lock.unlock()
         if repaired {
             defaults.set(1, forKey: Self.spreadFixKey)
