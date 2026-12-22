@@ -167,3 +167,7 @@ There's no App Store version, so you build it yourself. You need a Mac with Xcod
 
 - Word frequencies: [FrequencyWords](https://github.com/hermitdave/FrequencyWords) by Hermit Dave, CC BY-SA 4.0
 - Emoji list: Unicode `emoji-test.txt` 15.1
+
+## License
+
+KeyFlow's code is under the [MIT License](LICENSE). The word frequencies and the emoji list keep their own licenses (see Credits).

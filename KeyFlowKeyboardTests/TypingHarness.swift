@@ -237,7 +237,9 @@ final class FakeTextDocumentProxy: NSObject, UITextDocumentProxy {
 
 final class TestKeyboardViewController: KeyboardViewController {
     var fakeProxy: FakeTextDocumentProxy!
-    override var textDocumentProxy: UITextDocumentProxy { fakeProxy }
+    /// How often the keyboard asked for the app's text field.
+    private(set) var fieldAccesses = 0
+    override var openTextDocumentProxy: UITextDocumentProxy { fieldAccesses += 1; return fakeProxy }
     var fakeNeedsGlobe = false
     override var needsInputModeSwitchKey: Bool { fakeNeedsGlobe }
 }

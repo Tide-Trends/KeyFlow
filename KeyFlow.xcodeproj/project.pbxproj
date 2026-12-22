@@ -12,6 +12,7 @@
 		0898E20C17E8F4421DB03DCA /* SpatialAutocorrectEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D7949611C78921C9597E552 /* SpatialAutocorrectEngine.swift */; };
 		0D372592E51D63A9A2A7204A /* TextSnippetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0591248A5013659DE0130D3 /* TextSnippetStore.swift */; };
 		0E7E2D0CFFB0274BE52E670C /* KeyboardClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B8F218FA1D11102DF6EAC8B /* KeyboardClock.swift */; };
+		16C15B5EC1FA74F9C30E31A6 /* KeyboardLifetimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C485A05D827A2D246B1828D /* KeyboardLifetimeTests.swift */; };
 		193D979608531BC93D8A96AA /* KeyFlowSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 090EBCBA56D7E164E0182D5D /* KeyFlowSettings.swift */; };
 		19773AA85A8874A47A24CD70 /* CommandEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8593BF105D4F441CFBBF33C /* CommandEngine.swift */; };
 		1ABAA38DE4B60B74CE5E7AAC /* SwipeTrailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 795009677B812B748618B590 /* SwipeTrailView.swift */; };
@@ -43,6 +44,7 @@
 		70A9432B0508E00A07351C24 /* MoreView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3F1027E920C45C32BB1693A /* MoreView.swift */; };
 		728E3ABF9E1A2BD3EE15562D /* SwipeTypingEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8B839E51A09AB6B86264A42 /* SwipeTypingEngine.swift */; };
 		7339B1C7BB50FA29E1CB90C1 /* SmartFormatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A9FFE2E1A9F63EA2E2A9BFA /* SmartFormatter.swift */; };
+		734A0F3CE596C4FE2E1514D1 /* ClosedTextDocumentProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = F21B921899AB5B2A28F6ADE5 /* ClosedTextDocumentProxy.swift */; };
 		822A43AB6CF98F5E36C9F2E7 /* AutoFillSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F8C221CDD3BAB5C5C48FC29 /* AutoFillSettingsView.swift */; };
 		84126D6AA615983D338F5C49 /* AutoFillProfileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD4D0EAB8CCAEB0BBF427829 /* AutoFillProfileStore.swift */; };
 		882E70C10A228AA836B6E5DB /* KeyboardClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B8F218FA1D11102DF6EAC8B /* KeyboardClock.swift */; };
@@ -71,6 +73,7 @@
 		DA9E85807F6D2E92AA491640 /* PersonalPredictionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 714E669CAC4FEE8F6766FA78 /* PersonalPredictionTests.swift */; };
 		DB42A80BB1D04287B497F0CC /* UsageStatsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B8F10EAAB0DF8359F6A86C5 /* UsageStatsStore.swift */; };
 		DC65BA36DEBA3188CCDA3D5F /* SentenceContextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CA4DA3302718B8F3031EC5C /* SentenceContextTests.swift */; };
+		DCF0A160CD19B493F4A5BE42 /* ClosedTextDocumentProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = F21B921899AB5B2A28F6ADE5 /* ClosedTextDocumentProxy.swift */; };
 		E90DC16E0DD042AAD25392B6 /* EditingProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CB4BB682E23E2EE7845B7FA /* EditingProtectionTests.swift */; };
 		F213124FBB4CC768943331E0 /* KeyFlowKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 7B42668A5FE2875D6F26BBC5 /* KeyFlowKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		F2223B3F4CC62C4FC2C270E4 /* HideMyEmailStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B77D2A2F9EAEC9A669D6F1D /* HideMyEmailStore.swift */; };
@@ -191,6 +194,7 @@
 		168B4037B3D84EA1DF0B51B8 /* KeyboardCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardCanvasView.swift; sourceTree = "<group>"; };
 		16D6519CB688C8810AAC8E94 /* KeyFlowKeyboard.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = KeyFlowKeyboard.entitlements; sourceTree = "<group>"; };
 		1A1868B2636C91BA4310749E /* ClipboardStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardStore.swift; sourceTree = "<group>"; };
+		1C485A05D827A2D246B1828D /* KeyboardLifetimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardLifetimeTests.swift; sourceTree = "<group>"; };
 		1CB4BB682E23E2EE7845B7FA /* EditingProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditingProtectionTests.swift; sourceTree = "<group>"; };
 		216B95D97A5F00C028E26C37 /* TypingSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TypingSettingsView.swift; sourceTree = "<group>"; };
 		2A9FFE2E1A9F63EA2E2A9BFA /* SmartFormatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmartFormatter.swift; sourceTree = "<group>"; };
@@ -245,6 +249,7 @@
 		EA6BBE1A7705DE3785C81A76 /* BigramStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BigramStore.swift; sourceTree = "<group>"; };
 		ED092E4A8A7CFC82BDD203C5 /* TypoKindBenchmarkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TypoKindBenchmarkTests.swift; sourceTree = "<group>"; };
 		EF00E89F1D2106A5BA383835 /* AdaptiveAutocorrectTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdaptiveAutocorrectTests.swift; sourceTree = "<group>"; };
+		F21B921899AB5B2A28F6ADE5 /* ClosedTextDocumentProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClosedTextDocumentProxy.swift; sourceTree = "<group>"; };
 		F283492CBDB5051ED115220A /* KeyFlowApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyFlowApp.swift; sourceTree = "<group>"; };
 		FA50808C4C3101538CD9A38D /* lexicon_en.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = lexicon_en.txt; sourceTree = "<group>"; };
 		FBE0A40811DBF3A6FE5D9578 /* NowPlayingCleaner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlayingCleaner.swift; sourceTree = "<group>"; };
@@ -320,6 +325,7 @@
 		3759F2571C5F94F66E7E0574 /* KeyFlowKeyboard */ = {
 			isa = PBXGroup;
 			children = (
+				F21B921899AB5B2A28F6ADE5 /* ClosedTextDocumentProxy.swift */,
 				565A320EB50BE595840FBF79 /* EmojiPickerView.swift */,
 				60173F11C63CE1FC5B9F681A /* Info.plist */,
 				168B4037B3D84EA1DF0B51B8 /* KeyboardCanvasView.swift */,
@@ -397,6 +403,7 @@
 			children = (
 				1CB4BB682E23E2EE7845B7FA /* EditingProtectionTests.swift */,
 				056C4BF9C4E091DD64F450C1 /* FastTypingTests.swift */,
+				1C485A05D827A2D246B1828D /* KeyboardLifetimeTests.swift */,
 				5E0BF5B183680D2D16900AAA /* PhoneSizeTests.swift */,
 				88CC51DE382261143BFA2D3D /* TopBarFeatureTests.swift */,
 				C93DD885F99CBD659620237B /* TypingHarness.swift */,
@@ -618,12 +625,14 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				DCF0A160CD19B493F4A5BE42 /* ClosedTextDocumentProxy.swift in Sources */,
 				E90DC16E0DD042AAD25392B6 /* EditingProtectionTests.swift in Sources */,
 				D94B6B5C0C1E50604DA54386 /* EmojiPickerView.swift in Sources */,
 				467163F10DE06606C0B3A529 /* FastTypingTests.swift in Sources */,
 				627B275DE34E546CA7347753 /* KeyboardCanvasView.swift in Sources */,
 				882E70C10A228AA836B6E5DB /* KeyboardClock.swift in Sources */,
 				043B760FDA17E588D1BDC0A2 /* KeyboardDrawersView.swift in Sources */,
+				16C15B5EC1FA74F9C30E31A6 /* KeyboardLifetimeTests.swift in Sources */,
 				F64A53C06BDDA72456C3DCB2 /* KeyboardViewController.swift in Sources */,
 				554AD3525E263D488CACA94A /* PhoneSizeTests.swift in Sources */,
 				4CFCB01E95451C0A83FC86BA /* SmartTopBarView.swift in Sources */,
@@ -653,6 +662,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				734A0F3CE596C4FE2E1514D1 /* ClosedTextDocumentProxy.swift in Sources */,
 				B63801FD4DDD1DCA6267C22F /* EmojiPickerView.swift in Sources */,
 				24A543047872D4A402E80396 /* KeyboardCanvasView.swift in Sources */,
 				0E7E2D0CFFB0274BE52E670C /* KeyboardClock.swift in Sources */,

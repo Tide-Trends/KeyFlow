@@ -450,6 +450,52 @@ public class KeyboardViewController: UIInputViewController,
 
     static let minimumTouchableAlpha: CGFloat = 0.02
 
+    /// Set while the keyboard is off screen. The app's text field may be gone by then.
+    private var isClosed = false
+    /// The keyboard was put in a window since it last opened (never true in the tests).
+    private var wasInWindow = false
+    private var isOffScreen: Bool { (isClosed || wasInWindow) && viewIfLoaded?.window == nil }
+
+    /// The app's text field, as iOS hands it out.
+    var openTextDocumentProxy: UITextDocumentProxy { super.textDocumentProxy }
+
+    /// Work that finishes after the keyboard closed (a delayed re-check, a rewrite, a song change) must not
+    /// reach the old text field: iOS has freed parts of it, and reading it then crashed the keyboard.
+    public override var textDocumentProxy: UITextDocumentProxy {
+        isOffScreen ? ClosedTextDocumentProxy.shared : openTextDocumentProxy
+    }
+
+    /// iOS never frees a custom keyboard's root view (true even for an empty keyboard) and makes a new
+    /// keyboard in the same process at most openings. Left attached, our ~250 views and their drawings stayed
+    /// with it, about 2 MB every time, until iOS killed KeyFlow at its memory limit and showed Apple's keyboard.
+    deinit {
+        guard let left = viewIfLoaded?.subviews, !left.isEmpty else { return }
+        if Thread.isMainThread {
+            left.forEach { $0.removeFromSuperview() }
+        } else {
+            DispatchQueue.main.async { left.forEach { $0.removeFromSuperview() } }
+        }
+    }
+
+    /// Panels that aren't showing are rebuilt when next opened.
+    private func releaseHiddenPanels() {
+        func drop<V: UIView>(_ panel: inout V?, unless s: Surface) {
+            guard surface != s else { return }
+            panel?.removeFromSuperview()
+            panel = nil
+        }
+        drop(&_emojiPicker, unless: .emoji)
+        drop(&_clipboardDrawer, unless: .clipboard)
+        drop(&_emailDrawer, unless: .email)
+        drop(&_clipboardReader, unless: .reader)
+        drop(&_numPadDrawer, unless: .numPad)
+    }
+
+    public override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        releaseHiddenPanels()
+    }
+
     public override func loadView() {
         let input = KeyboardInputView(frame: .zero, inputViewStyle: .keyboard)
         input.allowsSelfSizing = true
@@ -503,11 +549,16 @@ public class KeyboardViewController: UIInputViewController,
         swipeEngine.personalBoost = { [weak self] word in self?.autocorrect.personalBoost(word) ?? 0 }
         swipeEngine.preloadAsync()
         buildHierarchy()
-        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in self.applyTheme() }
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+            // Closed keyboards pick the new look up when they next open.
+            if !self.isOffScreen { self.applyTheme() }
+        }
     }
 
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        isClosed = false
+        wasInWindow = false
         localBefore = nil
         if knownDocumentID != documentID { resetAfterOutsideChange() }
         knownDocumentID = documentID
@@ -569,6 +620,7 @@ public class KeyboardViewController: UIInputViewController,
 
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        wasInWindow = view.window != nil
         disableSystemGestureDelays()
         handOffForAutoFillIfNeeded()
     }
@@ -579,15 +631,25 @@ public class KeyboardViewController: UIInputViewController,
         stopObservingMusic()
         autocorrect.flush()
         stats.flush()
+        refreshWork?.cancel()
+        autoCapRecheckWork?.cancel()
+        isClosed = true
+    }
+
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isClosed { releaseHiddenPanels() }
     }
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        guard !isOffScreen else { return }
         updateHeight()
     }
 
     public override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        guard !isOffScreen else { return }
         updateFieldState()
         noteOutsideInsertion()
         if !scrubEngine.isActive, noticeOutsideChange() { resetAfterOutsideChange() }
@@ -645,7 +707,7 @@ public class KeyboardViewController: UIInputViewController,
         let scheduledEdit = lastEditTime
         let expectedShift = canvas.shiftState
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.lastEditTime == scheduledEdit, self.canvas.shiftState == expectedShift,
+            guard let self, !self.isOffScreen, self.lastEditTime == scheduledEdit, self.canvas.shiftState == expectedShift,
                   KeyboardClock.now() - self.lastEditTime > 0.3 else { return }
             let cleared = self.handleHostClearedText()
             // Keep our copy if iOS is merely showing an older version of it.
@@ -660,6 +722,7 @@ public class KeyboardViewController: UIInputViewController,
 
     public override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
+        guard !isOffScreen else { return }
         // The user tapped elsewhere or selected text: what the keyboard remembers about the old spot
         // (cached text, held-back space, undo history, the word being typed) no longer applies.
         if !scrubEngine.isActive, noticeOutsideChange() { resetAfterOutsideChange() }
@@ -1081,7 +1144,10 @@ public class KeyboardViewController: UIInputViewController,
         if let last = defaults.dictionary(forKey: Self.autoFillHandoffKey),
            let at = last["at"] as? Double, now - at < 60 || (last["doc"] as? String == doc && now - at < 900) { return }
         defaults.set(["doc": doc, "at": now], forKey: Self.autoFillHandoffKey)
-        KeyboardClock.after(0.05) { [weak self] in self?.advanceToNextInputMode() }
+        KeyboardClock.after(0.05) { [weak self] in
+            guard let self, !self.isOffScreen else { return }
+            self.advanceToNextInputMode()
+        }
     }
 
     /// Forgets everything tied to the old caret position.
@@ -1238,7 +1304,7 @@ public class KeyboardViewController: UIInputViewController,
         case .unconfirmed where attempt < 5:
             let generation = editGeneration
             KeyboardClock.after(0.1) { [weak self] in
-                guard let self, self.editGeneration == generation else { return }
+                guard let self, !self.isOffScreen, self.editGeneration == generation else { return }
                 retry()
             }
         default:
@@ -2433,6 +2499,7 @@ public class KeyboardViewController: UIInputViewController,
     // MARK: - Suggestion bar
 
     private func scheduleTopBarRefresh() {
+        guard !isOffScreen else { return }
         updateReturnKeyEnabled()
         refreshSwipeVocabulary()
         refreshWork?.cancel()
@@ -2447,7 +2514,7 @@ public class KeyboardViewController: UIInputViewController,
     func refreshTopBarNow() {
         refreshWork?.cancel()
         refreshWork = nil
-        guard settings.showTopMenuBar else { return }
+        guard !isOffScreen, settings.showTopMenuBar else { return }
         topBar.render(state: buildTopBarState(), palette: palette)
     }
 
