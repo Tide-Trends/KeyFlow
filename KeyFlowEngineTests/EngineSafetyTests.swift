@@ -62,6 +62,26 @@ final class EngineSafetyTests: XCTestCase {
         XCTAssertEqual(pasteboard.string, "third")
     }
 
+    func testBackgroundReadArrivesLaterAndNeverShowsTheOldClip() {
+        let store = ClipboardStore(defaults: testDefaults, pasteboard: pasteboard)
+        pasteboard.string = "old"
+        store.refreshFromSystemPasteboard(settings: settings)
+        pasteboard.string = "new"
+        let loaded = expectation(description: "loaded")
+        store.refreshFromSystemPasteboard(settings: settings) { loaded.fulfill() }
+        XCTAssertNil(store.activeBannerText, "The old clip must not be offered while the new one loads")
+        wait(for: [loaded], timeout: 5)
+        XCTAssertEqual(store.activeBannerText, "new")
+
+        // Holding the clipboard button while a read is pending gets the new text at once, and only once.
+        pasteboard.string = "newest"
+        store.refreshFromSystemPasteboard(settings: settings) { XCTFail("The direct read replaced this one") }
+        store.refreshFromSystemPasteboard(settings: settings)
+        XCTAssertEqual(store.activeBannerText, "newest")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(store.items.filter { $0.text == "newest" }.count, 1)
+    }
+
     func testChipWithoutAPasteboardReadNeverClearsTheClipboard() {
         let store = ClipboardStore(defaults: testDefaults, pasteboard: pasteboard)
         pasteboard.string = "someone else's clip"

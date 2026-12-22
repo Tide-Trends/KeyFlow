@@ -80,7 +80,11 @@ public final class ClipboardStore: ObservableObject {
     }
 
     /// Reads the system pasteboard (when Full Access is granted) and syncs new entries into history + active paste pill + OTP pill.
-    public func refreshFromSystemPasteboard(settings: KeyFlowSettings) {
+    ///
+    /// iOS may ask "would like to paste from…" and the read waits for the answer. With `onLoaded`, newly copied
+    /// text is read in the background, so the keyboard never freezes behind that question; `onLoaded` then runs on
+    /// the main thread. Without it the text is there on return.
+    public func refreshFromSystemPasteboard(settings: KeyFlowSettings, onLoaded: (() -> Void)? = nil) {
         xClearsSystemClipboard = settings.clipboardXClearsSystemClipboard
         load()
         pruneExpired(settings: settings)
@@ -97,21 +101,45 @@ public final class ClipboardStore: ObservableObject {
 
         // Reading the clipboard makes iOS show a "pasted from" banner, so only read it when it changed.
         let changeCount = pasteboard.changeCount
-        if changeCount == defaults.integer(forKey: Self.changeCountKey) {
+        let mustReadNow = onLoaded == nil && pendingRead == changeCount
+        if changeCount == defaults.integer(forKey: Self.changeCountKey), !mustReadNow {
             activeBannerText = settings.persistentClipboardPastePillEnabled ? defaults.string(forKey: Self.bannerKey) : nil
             return
         }
         defaults.set(changeCount, forKey: Self.changeCountKey)
 
-        guard pasteboard.hasStrings,
-              let raw = pasteboard.string,
+        guard let onLoaded else {
+            pendingRead = nil
+            finishRead(pasteboard.hasStrings ? pasteboard.string : nil, settings: settings, changeCount: changeCount)
+            return
+        }
+        // Don't offer the previous clip while the new one is on its way.
+        clearBanner()
+        guard pasteboard.hasStrings else { return }
+        pendingRead = changeCount
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, pasteboard] in
+            let raw = pasteboard.string
+            DispatchQueue.main.async {
+                // Something newer was copied, or a direct read already got it.
+                guard let self, self.pendingRead == changeCount else { return }
+                self.pendingRead = nil
+                self.finishRead(raw, settings: settings, changeCount: changeCount)
+                onLoaded()
+            }
+        }
+    }
+
+    /// The change count of a clip being read in the background.
+    private var pendingRead: Int?
+
+    private func finishRead(_ raw: String?, settings: KeyFlowSettings, changeCount: Int) {
+        guard let raw,
               case let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty,
               !trimmed.hasPrefix(KeyFlowConstants.syncPasteboardPrefix) else {
             clearBanner()
             return
         }
-
         ingestText(raw, settings: settings, pasteboardChangeCount: changeCount)
     }
 
@@ -165,6 +193,7 @@ public final class ClipboardStore: ObservableObject {
     /// `changeCount` so the chip's `×` can clear it later.
     public func copyToPasteboard(_ text: String, settings: KeyFlowSettings) {
         pasteboard.string = text
+        pendingRead = nil
         let changeCount = pasteboard.changeCount
         // Our own write: no need to read it back (and trigger the paste banner) on the next refresh.
         defaults.set(changeCount, forKey: Self.changeCountKey)

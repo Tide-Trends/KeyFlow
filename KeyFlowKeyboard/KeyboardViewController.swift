@@ -394,6 +394,11 @@ public class KeyboardViewController: UIInputViewController,
         clipboardHoldAction()
     }
 
+    private func clipboardDidLoad() {
+        refreshTopBarNow()
+        if surface == .clipboard { clipboardDrawer.reload() }
+    }
+
     private func clipboardHoldAction() {
         if noticeOutsideChange() { resetAfterOutsideChange() }
         let selected = hostSelection
@@ -515,7 +520,7 @@ public class KeyboardViewController: UIInputViewController,
         emailStore.reload()
         snippetStore.reload()
         emojiEngine.reloadUserData()
-        clipboardStore.refreshFromSystemPasteboard(settings: settings)
+        clipboardStore.refreshFromSystemPasteboard(settings: settings) { [weak self] in self?.clipboardDidLoad() }
         updateHeight()
         applyTheme()
         resetLayerForField()
@@ -796,7 +801,7 @@ public class KeyboardViewController: UIInputViewController,
         }
         if s == .clipboard {
             clipboardDrawer.isHidden = false
-            clipboardStore.refreshFromSystemPasteboard(settings: settings)
+            clipboardStore.refreshFromSystemPasteboard(settings: settings) { [weak self] in self?.clipboardDidLoad() }
             clipboardDrawer.reload()
         } else {
             _clipboardDrawer?.isHidden = true
